@@ -39,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces whole. With them, every screenshot of both consoles equals `main` within the difference between two runs
   of `main`. 3.7.1 also lets `sr-only` remove an earlier padding, so the hidden header of the mobile sidebar sheet
   loses its `p-4`; nothing changes on screen. Both consoles move together, from 3.7.0.
+- **The platform BOM on `main` is `0.13.0-dev`, and the build carries the BOM of `0.12.0`**
+  (`deploy/platform/platform-bom.yaml`, `deploy/platform/previous/0.12.0.yaml`, sha256
+  `ef656edb1f3a719b8b7e3654b88d08320464f8e08c3b2ddd2c40141dcdefec21`, the file of the tag byte for byte). The
+  `v0.12.0` release commit left the BOM at `0.12.0`, and the release gate refuses only `-dev`. For an upgrade: a
+  platform installed by `v0.12.0` or moved to its BOM is not refused (`bom_unsupported`) under a later build while
+  the file is carried, and its pins are those of `main`, so the plan from it has one change, the release, record
+  only: no seed part, no machine replaced. `TestPreviousBOMsMoveCertManager` states that answer, and
+  `TestUpgradeRollsNoMachine` compares eighteen of the twenty-seven previous BOMs with the BOM on `main`, none of
+  them rolling. It pins tenant cluster chart 0.1.20, as `0.12.0-rc.3` does, so `TestSandboxIsOffered` holds that a
+  platform on it is taken `spec.sandbox` in both placements. No move to that BOM and no apply on such a platform was
+  run on a lab by this change.
 
 ### Fixed
 
