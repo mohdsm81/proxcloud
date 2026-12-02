@@ -1195,7 +1195,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   newest 7.x and no `overrides` entry is needed. 7.1.2 rather than 7.1.0: 7.1.1 fixes a second Windows command
   injection that 7.1.0 left open, and 7.1.2 a regression of 7.1.0 in batch files found in `PATH`. Only the
   `cross-spawn` entries of the lockfiles change (version, URL, integrity); its own dependencies are the same in
-  7.1.2.
+  7.1.2. The `mcp-gateway` template image is built from its lockfile by a run of its own: the image
+  `deploy/templates/images.yaml` pins (`sandbox-mcp-gateway:20261123-57e85c5`) was built before this change and
+  still holds 7.0.6 until a rebuilt image is pinned.
   - *Test.* The repository's filesystem scan (Trivy 0.76.2, the command of `security-scan.yml`) and
     `check_scan_report.py` on `main` report the three blocking findings and exit 1; on this change they report none
     and exit 0.
@@ -1247,6 +1249,206 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     runtime and console images hold `libssl3`/`libcrypto3` 3.5.10-r0 and BusyBox 1.37.0-r32. The gate passes no
     `--target`, so the expiring npm `tar` exception of `security-scan.yml` never applies to a published image. Built again on a warm cache, the build stages are `CACHED` and every
     step of the `runtime` stage runs; without the filter (the old build) the `apk upgrade` step is `CACHED`.
+
+## [0.13.0-rc.2] - 2026-12-02
+
+The second release candidate of 0.13.0, published as a prerelease and never as `latest`. It is not the release:
+`v0.12.0` stays the current stable release, and the chart, the installer's ProxCloud pin and the Compose default still
+name it. It exists because of the drill of `v0.13.0-rc.1` (one lab of three Proxmox nodes, 2026-11-30 and 2026-12-01,
+through the product), which found that candidate not fit to become 0.13.0: a start of a function that never served was
+billed (6 of 12 such starts, 2 minutes each). It holds what is under Unreleased above, which is what `main` held at
+`ef4ad36a`, where its notes were closed: everything the first candidate held, the fix of that defect (#581), the three
+fixes the drill recommended (the `sandbox-proxy` hold for a function's only instance, #589, brought to the platform by
+the sandbox chart 0.2.2, #601, and its BOM pin, #606; the release gates off the wake path and the stop dated at a
+floor's lowering, #600), `cross-spawn` 7.1.2 for a critical advisory (CVE-2026-137199, #603), OpenSSL in the console
+images for a high one (CVE-2026-124709, #604), BusyBox in the console images for another (CVE-2026-140044, #614),
+release images built with fresh OS packages and scanned before their push (#610), an owner-approved, expiring scan
+exception for npm's own `tar` in the sandbox templates (#612), authorization fixes (#586), billing and payment fixes
+(#588), an organization's billing profile change settled as a project move (#609), a server rebuild under the
+project's lease (#616), two corrections of the upgrade notes (#613, #615), the API's
+bounds, rate limit and shutdown (#585), contained and serialized server creates (#583), the customer console's
+`Idempotency-Key` on server creates (#607), the consoles' browser hardening and realms (#580), the consoles' Terminal
+look and pages (#575, #576, #579, #582, #587, #590), three test fixes (#584, #605, #608) and the kept BOM of the first
+candidate (#574). A pull request merged after that commit and before the tag has
+its entry under Unreleased above and is not in the notes. The entries above are not repeated here. None of the changes
+since the first candidate has run on a lab: the candidate exists for that drill. Twelve of those pull requests (#575,
+#576, #579, #580, #582, #583, #584, #585, #586, #587, #588, #590) were opened and merged by a second maintainer on
+2026-11-30 and 2026-12-01 with no review before the merge; their review after the merge is under way, and this
+candidate was cut before it ended and before any lab drill of rc.2, by the project owner's choice. Not for a production
+site.
+
+### Pull requests since rc.1
+
+Each pull request in `v0.13.0-rc.1..v0.13.0-rc.2`, the release pull request aside. "No review" marks the twelve merged
+with no review before the merge.
+
+- #574: keeps the BOM of `0.13.0-rc.1` and sets `main` to `0.13.0-dev`.
+- #575 (no review): the new "Terminal" look in both consoles.
+- #576 (no review): billing as one page with tabs in the customer console.
+- #579 (no review): server pages in the Terminal layout, and no internal names in the customer console's copy.
+- #580 (no review): the consoles hardened in the browser and the realms behind them. At the upgrade everyone signs in
+  again, sign-in needs HTTPS, `proxcloud-ui` loses the password grant, refresh tokens rotate and access tokens last
+  300 s on every derived realm (Upgrade notes above).
+- #581: a start of a function that never served bills nothing.
+- #582 (no review): Terminal shell, page header and tables in both consoles.
+- #583 (no review): an interrupted server create is contained and removed, and the quota is held while one builds.
+- #584 (no review): a sandbox test keeps the held snapshot's charged hours in one month.
+- #585 (no review): the API's request bounds, write rate limit and shutdown in order, and an `Idempotency-Key` that
+  makes a server create safe to retry.
+- #586 (no review): project access tied to organization membership, the `OWNER` role guarded, SSO enforcement scoped
+  to the organization's verified domains and the accounts its provider created.
+- #587 (no review): the operator console shows the operator's email and a human role label.
+- #588 (no review): billing charges what ran and nothing else, and the payment gateways are sent the right amount.
+- #589: `sandbox-proxy` holds a request while a function's only instance restarts.
+- #590 (no review): a Terminal consistency pass over the consoles' pages.
+- #600: a wake no longer waits for the release gates, and the stop after a lowered floor is dated at the lowering.
+- #601: sandbox chart 0.2.2 pins the proxy build of #589.
+- #603: `cross-spawn` 7.1.2 (CVE-2026-137199) in the lockfiles of both consoles and of the `mcp-gateway` template.
+- #604: OpenSSL 3.5.10 (CVE-2026-124709) in both console images.
+- #605: the load balancer's install tests need no distribution mirror.
+- #606: the BOM pins sandbox chart 0.2.2.
+- #607: the customer console sends an `Idempotency-Key` when it creates a server, and the API names `Retry-After`
+  and `Idempotency-Replayed` in `Access-Control-Expose-Headers`.
+- #608: a test of sealed API key secrets checks the exact shape of a plain secret instead of a leading `sk`, which a
+  sealed value matched about once in 4,096 runs.
+- #609: re-pointing an organization at another billing profile settles its projects as a project move does, and is
+  refused (`409`) onto a `NEW` or `SUSPENDED` profile, or none, while a project holds anything billable.
+- #610: the five images are built with fresh OS packages and scanned with the gate of `security-scan.yml` before they
+  are pushed.
+- #612: an owner-approved exception, expiring 2026-12-31, for npm's own bundled `tar` 7.5.22 in the sandbox templates
+  and the controlled base (CVE-2026-140252 and the 17 `tar` advisories of 2026-12-02).
+- #613: the billing upgrade notes corrected: ISK and UGX were charged right, and a gap that began before the upgrade
+  is written off too.
+- #614: a full `apk upgrade` in the consoles' final stage, for BusyBox 1.37.0-r32 (CVE-2026-140044).
+- #615: the upgrade notes name who loses project access under #586 (a read-only query) and what each way of adding
+  them back restores.
+- #616: a server rebuild holds the project's lease, so a delete of the same server waits for it.
+
+### Fixed
+
+Since `v0.13.0-rc.1`, on `main` at `ef4ad36a`:
+
+- **A start of a function that never served bills nothing, whatever stops it** (#581, the drill's must-fix F4-a).
+- **`sandbox-proxy` holds a request while a function's only instance restarts** (#589, the drill's F3-a), and the
+  platform runs it: chart `proxcloud-sandbox` 0.2.2 pins the proxy build of `72b8c7a8` (#601), and the BOM pins 0.2.2
+  (#606).
+- **A wake no longer waits for the release gates after an idle minute** (#600, the drill's F2-a): on the lab 1.85 s of
+  the 6.9 s cold start (p50).
+- **The idle stop that follows a lowered floor is dated at the lowering** (#600, the drill's F2-b).
+- **`cross-spawn` 7.1.2 in the lockfiles of both consoles and of the `mcp-gateway` template** (#603, CVE-2026-137199,
+  critical). The `mcp-gateway` template image the candidate pins was built before the change (Known issues).
+- **OpenSSL 3.5.10 in both console images** (#604, CVE-2026-124709, high).
+- **Pressing Create again after a timeout no longer builds and bills a second server** (#607, issue #594): the
+  customer console sends one `Idempotency-Key` per submission while the form is unchanged.
+- **BusyBox 1.37.0-r32 in both console images** (#614, CVE-2026-140044, high).
+- **The published images take the OS packages of the day of their build, and are scanned before their push** (#610).
+  The `proxcloud-api` and `proxcloud-sandbox-runtime` images of `v0.13.0-rc.1` came from a cached layer with OpenSSL
+  3.5.9-r1 (CVE-2026-124709, CVE-2026-107494, high).
+- **Re-pointing an organization at another billing profile no longer bills its projects' month to date again** (#609).
+- **A delete of a server during its rebuild waits for the rebuild** (#616, issue #595): the rebuild could otherwise act
+  on a new VM, of any project, that took the freed VM id.
+
+### Changed
+
+- **The platform BOM's release is `0.13.0-rc.2`** (`deploy/platform/platform-bom.yaml`, sha256
+  `4a79937bdb709bd4927ead6045c8574ee3f42de3f62123446a78200debf4d913` on the release branch), with the pins of `main`:
+  those of `0.13.0-rc.1` but the component `sandbox`, chart `proxcloud-sandbox` 0.2.2
+  (`sha256:7888b58afa87a6f3996e49df75cded1655b6b28c97d90b33d802ec897d4e993a`, `upgradeFrom: ["0.1.0", "0.2.1"]`),
+  published by the tag `proxcloud-sandbox-v0.2.2` on `38dc1350`. The BOM differs from the one on `main` in the release
+  line alone. No chart of the product differs from its newest tag
+  (`git diff proxmox-kamaji-cluster-v0.1.20 -- deploy/charts/proxmox-kamaji-cluster`,
+  `git diff database-cluster-v0.5.2 -- deploy/charts/database-cluster`,
+  `git diff proxcloud-platform-v0.1.3 -- deploy/charts/proxcloud-platform` and
+  `git diff proxcloud-sandbox-v0.2.2 -- deploy/charts/proxcloud-sandbox` print nothing), so no chart tag is needed.
+  It is a release BOM, and the release gate passes on it and on the twenty-eight previous BOMs. The two goldens that
+  carry the release label (`render-secrets`, `render-seed-argocd`) follow; nothing else of the product changes.
+- **The plan from each previous BOM** (`PlanFor`, one control plane machine and one machine per group, four cases
+  each: no sandboxes, sandboxes asked for and not built, `shared` built, `separate` built; read by a throwaway test
+  on the release branch; phrase `upgrade <name> to 0.13.0-rc.2`, no part, no seed row, no machines row, no seed
+  backup, no functions row). From 0.13.0-rc.1: the release (record only) alone where no run built sandboxes, and the
+  release and `workload/sandbox` 0.2.1 to 0.2.2 (class `chart`, stage `workload-platform`, wave 4 with `shared`)
+  where one did; that move changes the image of `sandbox-proxy` alone, and the replicas it stops are those of 0.2.1,
+  which drain. From every other previous BOM the rows are those of 0.13.0-rc.1 under that candidate below with the
+  sandbox chart to 0.2.2: from 0.12.0 and 0.12.0-rc.3 the release alone, and the release and `workload/sandbox` 0.1.0
+  to 0.2.2 where a run built sandboxes; from 0.12.0-rc.2 and 0.12.0-rc.1 also `tenantCharts.kubernetes` 0.1.19 to
+  0.1.20; four changes from 0.11.1, 0.11.0, 0.10.2 and their candidates, six from 0.10.1 and its two candidates, and
+  a refusal by the pair gate from the nine BOMs on Kubernetes 1.35.10 (22, 23 and 26 changes).
+- **A candidate moves nothing a final moves.** The app chart, the installer's ProxCloud pin and `DEFAULT_VERSION`
+  stay on `v0.12.0`.
+
+### Verified on a lab
+
+On the first candidate, `v0.13.0-rc.1`, not on this one: the drill of 2026-11-30 and 2026-12-01 on one lab of three
+Proxmox nodes, through the product, with a read-only audit that recomputed every figure from the raw logs. The
+portal upgrade from `v0.12.0` (30.2 s, backup first, database not recreated, the API unreachable for 7.5 s); the
+site CA of TLS mode `internal` (one certificate for the four hostnames, byte-equal across three API restarts and one
+install); the BOM move from 0.12.0 with `shared` built and a sandbox running (two rows, 44 s, no machine, node,
+DaemonSet or QEMU process changed, the sandbox and its bill went on, 8 of 8 open streams cut once and 2 new
+connections refused within 0.6 s); the drain of chart 0.2.1 over 10 replica replacements (60 s streams 20 of 20
+whole, 200 s streams cut 125 s after their replica's delete, 0 of 1,648 new connections refused); functions switched
+on through the product (the tick refused without the portal CA, the gate opened on the real proxies' reports, the
+block refused with the scheduler off); a function served through its host; the idle stop at the idle time; cold
+start p50 6.9 s and p95 7.6 s (20 wakes; the plan's 5 s line not met, 1.85 s of it the release gates); 60 of 60
+requests across 30 wakes against the reaper with no minute billed twice; 20 rollbacks with 0 of 3,007 requests
+failed; suspend and resume; a secret in the environment and in no answer, log or table; gVisor pods with no token and
+no volume; 58 private targets closed from a function, the internet open but TCP 25; quota refusals; the portal down
+up to 76 s with 5,038 of 5,038 requests answered; the provider's block off with every function at zero within 14.5 s;
+the hold caps; 10 functions' items equal to the meter's rule to the exact decimal and November's sent bill right to
+the cent (30 items); deletes, the untick and the off. Not met there: a start that never served was billed (6 of 12,
+fixed by #581, not yet run again); a function's only instance killed gave `502` for about 1.3 s (93 requests after 20
+kills; fixed by #589 through chart 0.2.2, not yet run again); the egress cap on function pods (13.0 to 13.5 Mbit/s
+with a 10M annotation).
+
+### Not verified
+
+- This candidate was cut before the review of the twelve pull requests merged with no review (#575, #576, #579, #580,
+  #582, #583, #584, #585, #586, #587, #588, #590) ended, and before any lab drill of rc.2.
+- Everything since the first candidate: the fix #581 (the drill's K20 check again), the drill's recommended fixes
+  (#589 through chart 0.2.2, #600: no kill and no cold start was measured on this candidate), the `cross-spawn` bump
+  #603, the consoles' OpenSSL #604, and #574 to #590 on a lab or a site: authorization (#586), billing and payments
+  (#588), the API's bounds, rate limit and shutdown (#585), server creates (#583), the customer console's
+  `Idempotency-Key` (#607), the consoles' hardening, realms and pages (#575, #576, #579, #580, #582, #587, #590), an
+  organization's billing profile change (#609), the rebuild under the project's lease (#616) and the consoles' BusyBox
+  (#614).
+- The upgrade from `v0.13.0-rc.1` to this candidate (with sandboxes built, the chart 0.2.1 to 0.2.2 and its drain),
+  and from `v0.12.0` with this build's portal.
+- What the first drill could not show: an apply without `rotateFunctionWakeToken` while functions are on (every
+  apply there rotated, unticked or switched off); the cluster's RBAC and admission objects of function pods and the
+  wake Secret's content; a private image (K11); a pull cut at the 120 s bound and a wake onto a machine without the
+  image; a proxy replica killed; scaling past one instance and concurrency per instance; placement `separate`; the
+  90-day certificate renewal; a portal rollback; the installer path (#533); a real invoice with a payment provider;
+  a public portal address.
+- The candidate's images and its tag's workflows: they do not exist before the tag.
+
+### Known issues
+
+- A function's egress is not rate-capped: the bandwidth annotation is not enforced on function pods (13.0 to 13.5
+  Mbit/s with a 10M annotation on the lab, 3 of 3).
+- A cold start from zero took about 7 s on the first drill (p50 6.9 s, p95 7.6 s, with the image on the machine), and
+  the image is pulled again on every start. #600 takes the release gates (1.85 s of the median) off the wake; this
+  candidate's cold start was not measured.
+- The `mcp-gateway` template image the candidate pins (`sandbox-mcp-gateway:20261123-57e85c5` in
+  `deploy/templates/images.yaml`) still holds `cross-spawn` 7.0.6 (CVE-2026-137199): #603 changed its lockfile only,
+  and the rebuild on `main` failed on an outage of Ubuntu's archive. A new image reaches a site when a later pull
+  request pins it.
+- The clusterctl image the BOM pins (`proxcloud-clusterctl:v1.14.4-1`, the pin of 0.12.0 and 0.13.0-rc.1 too) holds
+  `libssl3` and `libcrypto3` 3.5.9-r0 (CVE-2026-124709 and CVE-2026-107494, high; fixed in 3.5.9-r2 and 3.5.10-r0)
+  and BusyBox 1.37.0-r31 (CVE-2026-140044, high; fixed in 1.37.0-r32), scanned at its pinned digest on 2026-12-02.
+  #604, #614 and #610 fixed the five images a `v*` tag publishes only.
+- npm's own `tar` 7.5.22 (CVE-2026-140252 and the 17 `tar` advisories of 2026-12-02, high; fixed in `tar` 8.0.0, one
+  in 8.0.2, which no release of npm or Node.js bundles yet) is in the template images the candidate pins: `base` and
+  `node` (npm 11.21.2, read in the images on 2026-12-02) and the six templates built on `base`, `mcp-gateway` among
+  them. The scan of `main` finds it in `code-interpreter` and in the controlled base prototype (not published) too,
+  and passes on it only through the owner's exception, which expires on 2026-12-31 (#612, #611). The images and the
+  chart the tag publishes hold no npm, and their scan before the push applies no exception. The fix of the template
+  images follows.
+- The `proxcloud-api` and `proxcloud-sandbox-runtime` images of `v0.13.0-rc.1` carry OpenSSL 3.5.9-r1
+  (CVE-2026-124709, CVE-2026-107494, high) from a cached layer; this candidate's are built fresh (#610).
+- The rc.1 known issue "the provider row keeps `secret.functionWakeToken` after an off" is withdrawn: on the drill
+  both offs removed it. The rc.1 known issues of the `502` after a single instance's crash and of the stop dated back
+  after a lowered floor are fixed (above).
+- The other open findings an operator or a tenant can meet, and the known issues of 0.12.0 that are still true, are
+  listed in `docs/releases/v0.13.0-rc.2.md`.
 
 ## [0.13.0-rc.1] - 2026-11-30
 
