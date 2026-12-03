@@ -51,5 +51,4 @@
   - Lab-measured as Proxmox objects (spike V4 to V6: `DROP` acts within 6.1 s both ways and cuts no open inbound
     connection, the DNS rules open exactly the named resolver on both zone kinds, a DHCP renewal passes under
     `DROP`); the portal's own path is tested against a fake Proxmox and PostgreSQL and has not run on a site. The
-    client console does not offer the switch yet (the console change of this release); until then the security
-    group page still says that outbound traffic is always allowed. `docs/api.md`, `docs/cloud-integration.md`.
+    client console offers the switch on a server's Security tab (below). `docs/api.md`, `docs/cloud-integration.md`.
