@@ -911,7 +911,7 @@ sequenceDiagram
   H->>R: insert row, audit
   H->>R: delete the reservation
   H-->>SPA: 200 resource
-  SJ->>PVE: every 15 min, per project: RemoveStaleBuilds (build-named VMs older than 25 min are destroyed)
+  SJ->>PVE: every 15 min, per project: RemoveStaleBuilds (build-named VMs older than 25 min are destroyed; rebuild donors older than 25 min too, they hold no address; one still locked is logged)
   SJ->>SJ: right after each destroy, PublicIPRepo.ReleaseServerBefore: the project's addresses of that vmid made before it (own 30 s context)
   SJ->>PVE: pool VMs (a build-named VM, or one without the proxcloud tag and without a row, is no server)
   SJ->>R: Reconcile rows
