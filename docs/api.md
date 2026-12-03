@@ -142,6 +142,33 @@ Security group rules on a Proxmox provider: actions on
 allow list for inbound traffic. Nothing here is lab-verified on PVE 9.2 in this
 form; the tests run against a fake Proxmox.
 
+A project is limited in what it writes into the cluster's firewall configuration, which every project's rules are
+read from: 10 security groups and 100 rules in them, unless the project's quota or the provider's default quota says
+otherwise (`securityGroups`, `securityGroupRules`; each key by itself: the project's, else the provider default's,
+else the built-in number; never unlimited). The count is read from Proxmox under a lock per project, held until the
+write is done. The project's `default` group and a Kubernetes cluster's group are the platform's and are not counted,
+nor are the rules the platform wrote into them; for a rule added to one of them, that group's rules count with the
+project's own. So the rule limit bounds the project's own groups, and each platform-made group by itself: with
+`default` alone a project can hold up to twice the limit (100 in its own groups and `default` filled to 100), and
+up to the limit more for each cluster's group. Creating a group or adding a rule beyond the limit answers `409`
+(`Quota exceeded for securityGroupRules: 100 in use, 1 requested, limit 100`) and nothing reaches Proxmox; `503`
+when the count cannot be read. A project that already holds more keeps everything and is refused the next add. A
+group's `name` (at most 64 characters) and a rule's `description` (at most 255) are one line without control
+characters, or the answer is `400`.
+
+Every write to that configuration goes to Proxmox one at a time per provider. When Proxmox answers that its own lock
+of the file timed out (`500 cfs-lock 'firewall-cluster' error: got lock request timeout`), nothing was written and
+the write is sent again, up to three times; after that a group create, `ADD_RULE`, `UPDATE_RULE`, `DELETE_RULE` and a
+group delete answer `409` with `The firewall is busy with other changes. Try again in a moment`. After a rule add,
+edit or delete the cache row of that group alone is read again.
+
+`GET /api/v1/admin/service/{id}/firewall-size` (`admin:service:read`, a Proxmox provider; `400` for another kind,
+`502` when Proxmox cannot be read) answers `{"lines": n, "warnAbove": 5000}`: the rules and IP set entries of the
+cluster's firewall file, the cluster's own rules, every group's and every set's, whoever made them, read live with
+one request per group and per set. The provider's Quota tab shows it, with a warning above `warnAbove`: the size at
+which the growth measured on the lab's three nodes reaches 10 s to enforce a change (measured up to about 2,700; to
+be measured again on a real cluster).
+
 - `LIST_RULES`: the rules, from the cache row. Each has `id`, `direction`
   (`ingress` or `egress`), `protocol`, `port_range` (`22` or `8000:8100`),
   `remote_ip_prefix` (the source of an ingress rule, the destination of an egress
@@ -183,7 +210,9 @@ form; the tests run against a fake Proxmox.
   action other than ACCEPT, a source port, a port list, a macro, an ICMP type,
   a remote on the near side) is not edited: the answer is a `409` that says to
   delete it and add a new one, because the edit would drop those settings. Not
-  verified on a lab.
+  verified on a lab. An edit takes the project's lock and is allowed at the rule
+  limit (the group holds one rule more for a moment); above the limit it answers
+  `409`, as an add does.
 
 Load balancer readiness: `POST /api/v1/project/{id}/cloud/action` with
 `{"action":"LIST_LOAD_BALANCER_WARNINGS"}` on a Proxmox service answers
