@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import unittest
 from unittest import mock
+import urllib.parse
 
 import yaml
 
@@ -34,9 +35,31 @@ def read_yaml(relative_path):
     return yaml.safe_load((ROOT / relative_path).read_text(encoding="utf-8"))
 
 
-def nightly_run(conclusion="failure", attempt=1, run_id=4711):
-    return {"id": run_id, "conclusion": conclusion, "run_attempt": attempt, "created_at": "2026-12-04T19:41:00Z",
-            "html_url": "https://github.com/o/r/actions/runs/%d" % run_id}
+def nightly_run(conclusion="failure", attempt=1, run_id=4711, event="schedule", created="2026-12-04T19:41:00Z",
+                branch="main"):
+    return {"id": run_id, "conclusion": conclusion, "run_attempt": attempt, "created_at": created, "event": event,
+            "head_branch": branch, "html_url": "https://github.com/o/r/actions/runs/%d" % run_id}
+
+
+RUNS = "/repos/o/r/actions/workflows/test.yml/runs?branch=main&event=%s&status=completed&per_page=%d"
+SCHEDULED, BY_HAND = RUNS % ("schedule", 1), RUNS % ("workflow_dispatch", 100)
+SINCE = "&created=%3E%3D"  # created>=, URL-encoded
+
+
+def runs_by_event(schedule=(), dispatch=(), comments=(), total=None):
+    """get(path) as the API answers: the newest of `schedule`, the runs of `dispatch` created at or after the bound
+    of the query (every one without a bound), total_count (`total` when given), and the comments on other paths."""
+    def get(path):
+        if path == SCHEDULED:
+            return {"workflow_runs": list(schedule)[:1]}
+        if path.startswith(BY_HAND):
+            bound = path[len(BY_HAND):]
+            assert bound == "" or bound.startswith(SINCE), path
+            bound = urllib.parse.unquote(bound[len(SINCE):])
+            runs = [run for run in dispatch if run["created_at"] >= bound]
+            return {"total_count": len(runs) if total is None else total, "workflow_runs": runs}
+        return list(comments)
+    return get
 
 
 def comment(body, association="MEMBER", user_type="User"):
@@ -45,10 +68,77 @@ def comment(body, association="MEMBER", user_type="User"):
 
 class NightlyGateTests(unittest.TestCase):
     def test_a_green_first_attempt_passes_without_reading_comments(self):
-        get = mock.Mock(return_value={"workflow_runs": [nightly_run("success")]})
-        self.assertIsNone(policy.check_nightly("o/r", get))
-        get.assert_called_once_with(
-            "/repos/o/r/actions/workflows/test.yml/runs?branch=main&event=schedule&status=completed&per_page=1")
+        for runs, by_hand in (({"schedule": [nightly_run("success")]}, BY_HAND + SINCE + "2026-12-04T19%3A41%3A00Z"),
+                              ({"dispatch": [nightly_run("success", event="workflow_dispatch")]}, BY_HAND)):
+            with self.subTest(runs=runs):
+                get = mock.Mock(side_effect=runs_by_event(**runs))
+                self.assertIsNone(policy.check_nightly("o/r", get))
+                # The runs by hand since the newest scheduled run (all without one), on one page of 100.
+                self.assertEqual([call.args[0] for call in get.call_args_list], [SCHEDULED, by_hand])
+
+    def test_a_run_by_hand_never_clears_a_red_run(self):
+        red_night = nightly_run("failure", created="2026-12-03T19:41:07Z")
+        green_by_hand = nightly_run("success", run_id=4800, event="workflow_dispatch", created="2026-12-04T01:02:03Z")
+        why = policy.check_nightly("o/r", runs_by_event([red_night], [green_by_hand]))
+        self.assertIn("runs/4711 is failure", why)
+        self.assertIn("triage-verdict: 4711 ", why)
+        night_verdict = comment("triage-verdict: 4711 test defect, fixed in #700")
+        self.assertIsNone(policy.check_nightly("o/r", runs_by_event([red_night], [green_by_hand], [night_verdict])))
+        # With no scheduled run, every run by hand counts: a green one after a red one does not clear it.
+        red_by_hand = nightly_run("failure", run_id=4800, event="workflow_dispatch", created="2026-12-04T01:02:03Z")
+        green_later = nightly_run("success", run_id=4900, event="workflow_dispatch", created="2026-12-04T06:00:00Z")
+        why = policy.check_nightly("o/r", runs_by_event(dispatch=[green_later, red_by_hand]))
+        self.assertIn("runs/4800 is failure", why)
+        verdict = comment("triage-verdict: 4800 mirror: the package step failed three times, no test ran")
+        self.assertIsNone(policy.check_nightly("o/r", runs_by_event(dispatch=[green_later, red_by_hand],
+                                                                    comments=[verdict])))
+
+    def test_a_newer_scheduled_run_clears_a_red_run(self):
+        green_night = nightly_run("success", created="2026-12-04T19:41:07Z")
+        red_by_hand = nightly_run("failure", run_id=4800, event="workflow_dispatch", created="2026-12-04T01:02:03Z")
+        self.assertIsNone(policy.check_nightly("o/r", runs_by_event([green_night], [red_by_hand])))
+        # A red run by hand after the night refuses the tag, as a red night does, until a verdict names it.
+        red_later = nightly_run("failure", run_id=4900, event="workflow_dispatch", created="2026-12-04T21:00:00Z")
+        why = policy.check_nightly("o/r", runs_by_event([green_night], [red_by_hand, red_later]))
+        self.assertIn("runs/4900 is failure", why)
+        self.assertNotIn("4800", why)
+        verdict = comment("triage-verdict: 4900 mirror: the package step failed three times, no test ran")
+        self.assertIsNone(policy.check_nightly("o/r", runs_by_event([green_night], [red_later], [verdict])))
+
+    def test_every_red_run_judged_needs_its_own_verdict(self):
+        red_night = nightly_run("failure", created="2026-12-03T19:41:07Z")
+        red_by_hand = nightly_run("failure", run_id=4800, event="workflow_dispatch", created="2026-12-04T01:02:03Z")
+        night_verdict = comment("triage-verdict: 4711 test defect, fixed in #700")
+        get = mock.Mock(side_effect=runs_by_event([red_night], [red_by_hand], [night_verdict]))
+        why = policy.check_nightly("o/r", get)
+        self.assertIn("runs/4800 is failure", why)
+        self.assertNotIn("runs/4711", why)
+        # The comments are read since the oldest red run.
+        self.assertEqual(get.call_args_list[2].args[0],
+                         "/repos/o/r/issues/comments?since=2026-12-03T19%3A41%3A07Z&per_page=100&page=1")
+        both = [night_verdict, comment("triage-verdict: 4800 the same test defect")]
+        self.assertIsNone(policy.check_nightly("o/r", runs_by_event([red_night], [red_by_hand], both)))
+
+    def test_more_runs_by_hand_than_one_page_refuses(self):
+        green_night = nightly_run("success", created="2026-12-04T19:41:07Z")
+        green_by_hand = nightly_run("success", run_id=4800, event="workflow_dispatch", created="2026-12-04T21:00:00Z")
+        for schedule in ([green_night], []):
+            with self.subTest(scheduled=bool(schedule)):
+                why = policy.check_nightly("o/r", runs_by_event(schedule, [green_by_hand], total=101))
+                self.assertIn("101 completed runs", why)
+                self.assertIsNone(policy.check_nightly("o/r", runs_by_event(schedule, [green_by_hand], total=1)))
+
+    def test_a_run_of_another_branch_or_event_never_counts(self):
+        # The queries ask for main and the event; a run the API returns anyway is not read.
+        red_night = nightly_run("failure", created="2026-12-03T19:41:07Z")
+        for branch, event in (("fix/nightly", "workflow_dispatch"), ("v0.14.0-rc.1", "workflow_dispatch"),
+                              ("main", "push"), ("main", "pull_request"), ("main", "schedule")):
+            stray = nightly_run("success", run_id=4800, event=event, branch=branch, created="2026-12-04T01:00:00Z")
+            with self.subTest(branch=branch, event=event):
+                if event != "schedule":  # a schedule run in the answer of the workflow_dispatch query
+                    self.assertIn("no nightly run", policy.check_nightly("o/r", runs_by_event([stray])))
+                self.assertIn("no nightly run", policy.check_nightly("o/r", runs_by_event(dispatch=[stray])))
+                self.assertIn("runs/4711 is failure", policy.check_nightly("o/r", runs_by_event([red_night], [stray])))
 
     def test_a_red_or_rerun_night_needs_a_verdict_that_names_it(self):
         verdict = "triage-verdict: 4711 mirror: the package step failed three times, no test ran"
@@ -67,7 +157,7 @@ class NightlyGateTests(unittest.TestCase):
                         comment("triage-verdict: 47110 a longer id")):
             with self.subTest(body=refused["body"], who=refused["author_association"]):
                 self.assertIsNotNone(policy.nightly_verdict(run, [refused]))
-        self.assertIn("no scheduled run", policy.nightly_verdict(None, []))
+        self.assertIn("gh workflow run test.yml --ref main", policy.nightly_verdict(None, []))
 
     def test_comments_are_read_since_the_run_on_every_page(self):
         pages = {1: [comment("x")] * 100, 2: [comment("triage-verdict: 4711 test defect, fixed in #700")]}
@@ -76,13 +166,13 @@ class NightlyGateTests(unittest.TestCase):
         def get(path):
             calls.append(path)
             if "/actions/" in path:
-                return {"workflow_runs": [nightly_run()]}
+                return runs_by_event([nightly_run()])(path)
             return pages[int(path.rsplit("page=", 1)[1])]
 
         self.assertIsNone(policy.check_nightly("o/r", get))
-        self.assertEqual(calls[1:], ["/repos/o/r/issues/comments?since=2026-12-04T19%3A41%3A00Z&per_page=100&page=1",
+        self.assertEqual(calls[2:], ["/repos/o/r/issues/comments?since=2026-12-04T19%3A41%3A00Z&per_page=100&page=1",
                                      "/repos/o/r/issues/comments?since=2026-12-04T19%3A41%3A00Z&per_page=100&page=2"])
-        self.assertIn("no scheduled run", policy.check_nightly("o/r", lambda path: {"workflow_runs": []}))
+        self.assertIn("no nightly run", policy.check_nightly("o/r", runs_by_event()))
 
     def test_main_fails_closed(self):
         for result, code in ((None, 0), ("red", 1)):
