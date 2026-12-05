@@ -210,6 +210,36 @@ read zero without it; in search, bills need `billing_profile:read_invoices`. The
 list of a project needs `project:cloud_resource:read` or `project:manage_members`.
 Redeeming a promotion code needs `billing_profile:update` on the profile's organization.
 
+**What a `MEMBER` reads of billing.** The built-in `MEMBER` role holds `billing_profile:read`,
+`read_invoices`, `download_invoices` and `read_transactions`, and none of the patterns that change
+something: `update`, `add_funds`, `manage_payment_methods`, `create`, `delete`
+(`internal/platform/rbac/roles.go`; `TestFinancialMutationPermsRestrictMember` holds `read` and the
+absence of `update`, `add_funds` and `manage_payment_methods`).
+The permission is the organization's, not a project's, and so is the billing profile: a `MEMBER`
+reads the organization's profile, its balance, its bills and its payment history, also where a
+bill covers a project they are not a member of, and changes none of it. That is one profile
+paying for one organization, the normal case. For a profile an operator has attached to a second
+organization the code has no single rule, and the routes name the organization in two ways: the
+read of the profile and the bill and transaction routes take any organization on the profile
+that the caller is a member of, under the role held there (`GetOrganizationForBillingProfile`),
+and the bills cover the projects of both organizations; the profile's `cost-info`, promotional
+credits, card list, bank transfers and savings ask for `billing_profile:read` on the profile's
+own organization (`requireBillingProfileRead`). An organization that
+wants members without those reads gives them a custom role without the `billing_profile:*`
+patterns: the organization's billing routes that read a profile's bills, transactions, cards,
+credits or savings then refuse them (`403`), the profile list (`GET /billing-profile`) answers empty, `cost-info` reads zeros and search returns no
+bill. Four reads stay open under such a role. The read of one profile
+(`GET /billing-profile/{billingProfileId}`) asks only that the caller is a member of the
+organization that holds the profile, so it answers the profile's summary with its balance and
+credits to every member of the organization, whatever their role. The project's billing summary
+(`GET /project/{id}/billing`, the MCP tool `get_project_billing`) asks only that the caller can
+open the project, so it answers the paying profile and its balance to every member of the project,
+whatever their role. The project's resource statistics (`GET /project/{id}/resource/count`) ask
+only for `project:cloud_resource:read`, and their `unpaidBills` field is the number of `SENT`
+bills of the paying profile: such a member reads how many bills are unpaid, not the bills. And a
+project `OWNER` holds ADMIN-level permissions on that project, so `cost-info` and search there
+still show them the balance and the bills of the profile that pays for it.
+
 Joining an organization takes the person's consent (`internal/platform/org/invite.go`).
 `POST /organizations/{id}/member` stores an invitation bound to the email address, with the
 role and projects asked for, and answers the same whether or not an account has the address.
@@ -347,7 +377,7 @@ vary by auth), but no credential is required.
 
 | Prefix | Why |
 |--------|-----|
-| `/openapi.json` | OpenAPI document |
+| `/openapi.json` | OpenAPI stub (no paths); liveness target |
 | `/mcp` | MCP endpoint (the MCP handler runs its own dual-scheme gate) |
 | `/api/v1/auth/` | Login / auth callbacks (owned by the IdP flow, not bearer-protected) |
 | `/api/v1/download/` | Signed download links (the token in the URL is the auth) |

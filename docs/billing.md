@@ -1218,6 +1218,43 @@ would add usage with a 409: every create, an object upload, new or rotated S3 ke
 snapshots, backups and objects. S3 keys already issued keep working against the object store itself until the project is
 deleted.
 
+**A negative balance alone refuses no create.** No create reads the balance. Three requests do read it, and are refused below
+zero with the profile `ACTIVE` and nothing suspended: the owner's delete of the profile (409, the paragraph on the delete above),
+and the two that change who pays for a project, `POST /api/v1/project/{id}/billing/{billingProfileId}` and
+`PUT /api/v1/project/{id}/organization` (400 "The billing profile is not valid for changing." when the profile the project
+leaves or the one it would move to reads below zero; `profileValidForChanging`, `internal/platform/project/handler.go`). A
+project cannot leave a profile in debt this way. What refuses a create is the project's status
+(`refuseNewUsage`, on every cloud create: servers, Kubernetes clusters, managed databases, sandboxes and functions alike), and
+billing holds a project `DISABLED` only while the profile that pays for it is not `ACTIVE`: suspended, or not active yet (a
+project created under a `NEW` profile, or moved to one or to an organization with none, see below). Under an `ACTIVE` profile
+the only way there is a suspension. The payment mode changes nothing here: a `PREPAID` profile whose usage has run past its
+credit keeps creating, and keeps being charged, until the policy above suspends it. With automatic suspension off, which is
+how an installation starts (no seed sets `suspensionConfiguration`), that is never. With it on, it is the first
+`autoSuspensionJob` pass after the `suspendedAt` limit is crossed, so up to 30 minutes later, and it is a suspension: there is
+no state that only refuses creates. The walk disables each project, deletes its running sandboxes
+(`Handler.DeleteProjectSandboxes`) and pauses its running servers (`billingCloudSuspender.pauseProjectServers`, `cmd/api/main.go`);
+a resume brings back the servers the walk paused and no sandbox. Paused sandboxes and sandbox snapshots are kept, and none is
+resumed or woken while the project or the profile is held (`sandboxBillingGate`). The end of the suspension does not open that
+resume: the saved lifecycle is held everywhere today (`SavedLifecycleAvailable`, `internal/cloud/sandbox/runtime_saved.go`), so
+the resume of a paused sandbox is refused with or without a suspension. Functions are kept, and the reaper
+(`ReapFunctions`) takes them to zero instances while the project cannot be billed.
+To stop a profile at zero, give it a `BALANCE` policy with a `suspendedAt` balance of 0 (eligible at `balance ≤ 0`), in the
+operator console's billing configuration or on the profile itself with `overwriteSuspension`; a profile's own policy is read only while the global one is enabled.
+The comparison includes the limit. At 0 an `ACTIVE` profile with no credit and no bill is suspended at the first pass, and a
+suspended profile that pays every bill lands on exactly 0 and stays suspended: it resumes only with a balance above the limit
+(above the highest warning limit where the policy has warnings, `StartAtSuspensionLimit`). A `suspendedAt` just below zero
+(-0.01) stops only a profile that owes. The policy does not read the
+payment mode either: a global `BALANCE` limit also covers `POSTPAID` profiles, whose balance goes below zero as soon as their
+open bill holds more than their credit. Sandboxes and functions also read the paying profile's status on the request itself
+(`sandboxBillingGate`), so they are refused from the moment the profile is `SUSPENDED`, before the walk has disabled the project.
+
+**A negative balance is not by itself a debt past due.** The balance counts the running month's `OPEN` bill
+([Balance and due](#balance-and-due)), so a profile with no deposit, one that settles its bills by card or was activated by
+validation, reads below zero as soon as that bill holds a charge. A rule that refused creates below zero would refuse every such
+profile, which is why the limit is the operator's policy and not a fixed one. The customer page
+`web/client/src/docs/content/concepts/billing-and-metering.md` says the same in the customer's words, and
+[auth.md](auth.md#organization-roles-and-what-follows-them) says who in an organization reads the balance.
+
 **What lifts `DISABLED`** — an operator's enable, a resume of the profile that paid for it, its activation, or opening the
 project when nothing holds it any more: billing is unconfigured or the paying profile is `ACTIVE`. A project an operator disabled
 (`disabledByOperator`) comes back only through an operator, whatever billing does. Disabling a project billing already holds
