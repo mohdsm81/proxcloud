@@ -179,7 +179,7 @@ var clientComputeTools = []toolDef{
 	},
 	{
 		name:   "server_action",
-		desc:   "Run a power action on a server. action: one of REBOOT (soft), HARDREBOOT, START, STOP. Backups, snapshots, restores and protection have their own tools.",
+		desc:   "Run a power action on a server. action: one of REBOOT (soft), HARDREBOOT, START, STOP. The call answers when the action is over: STOP waits up to 60 seconds for the guest to shut down and then powers it off; REBOOT answers 409 after about 60 seconds when the guest does not react (for example while it still boots), and HARDREBOOT does not wait for the guest. Backups, snapshots, restores and protection have their own tools.",
 		method: "POST",
 		path:   "/api/v1/project/{id}/cloud/{resourceId}/action",
 		params: []param{
@@ -198,12 +198,12 @@ var clientComputeTools = []toolDef{
 		params: []param{
 			projectID,
 			{name: "type", in: "body", fixed: "VOLUME"},
-			dataParam("Volume spec: {\"sizeGiB\": integer (required), \"serverId\": string (server resource id; omit for a standalone volume), \"availabilityZone\": string (node of a standalone volume, optional), \"type\": string (storage-profile slug, optional)}.", true),
+			dataParam("Volume spec: {\"sizeGiB\": integer (required, at least 1), \"name\": string (optional, at most 64 characters; a name is derived when omitted), \"serverId\": string (server resource id; omit for a standalone volume), \"availabilityZone\": string (node of a standalone volume, optional), \"type\": string (storage-profile slug, optional)}.", true),
 		},
 	},
 	{
 		name:   "delete_volume",
-		desc:   "Delete a cloud resource (e.g. a volume) by its resource id. Irreversible: the id decides what is deleted, so pass a volume id from list_volumes. A volume still attached to a server is refused (409); detach it first.",
+		desc:   "Delete a cloud resource (e.g. a volume) by its resource id. Irreversible: the id decides what is deleted, so pass a volume id from list_volumes. A volume still attached to a server is refused (409); detach it first. With a server's id the server is deleted with its boot disk and its backups, and its data volumes are kept: each stays in the project as a detached volume (find it with list_volumes), still billed, until it is deleted itself (the REST query deleteVolumes=true destroys them with the server).",
 		method: "DELETE",
 		path:   "/api/v1/project/{id}/cloud/{resourceId}",
 		params: []param{projectID, resourceID("Volume resource id (from list_volumes).")},
@@ -220,14 +220,14 @@ var clientComputeTools = []toolDef{
 	// Snapshots: point-in-time states of a server's disks, kept on the server.
 	action("list_server_snapshots", "List a server's snapshots (name, description, createdAt, latest).", "LIST_SNAPSHOTS", "Server resource id."),
 	action("create_server_snapshot", "Take a snapshot of a server.", "CREATE_SNAPSHOT", "Server resource id.",
-		dataParam("{\"name\": string (required: a letter, then 2 to 40 letters, digits, dashes, underscores), \"description\": string}.", true)),
+		dataParam("{\"name\": string (required: 2 to 40 characters, a letter first, then letters, digits, dashes, underscores), \"description\": string}.", true)),
 	destructive(action("rollback_server_snapshot", "Roll a server back to one of its snapshots. Anything written since the snapshot is lost.", "ROLLBACK_SNAPSHOT",
 		"Server resource id.", dataParam("{\"name\": string} (from list_server_snapshots).", true))),
 	action("delete_server_snapshot", "Delete one snapshot of a server. Irreversible.", "DELETE_SNAPSHOT", "Server resource id.",
 		dataParam("{\"name\": string} (from list_server_snapshots).", true)),
 	// Protection: the billed "Protected" add-on (high availability across two nodes).
-	action("enable_server_protection", "Turn on the Protected add-on for a server: it fails over to another node when its node dies (billed while on). Returns {result: {available, reason, protection}}.", "ENABLE_PROTECTION", "Server resource id."),
-	destructive(action("disable_server_protection", "Turn off the Protected add-on for a server: it no longer fails over to another node. Returns {result: {available, reason, protection}}.", "DISABLE_PROTECTION",
+	action("enable_server_protection", "Turn on the Protected add-on for a server: it fails over to another node when its node dies (billed while on). Returns {result: {available, reason, protection}}; refused with 409 and the reason when the provider cannot protect servers (for example, it needs at least two nodes). A server's data.server.protection (get_cloud_resource) is absent while protection is off.", "ENABLE_PROTECTION", "Server resource id."),
+	destructive(action("disable_server_protection", "Turn off the Protected add-on for a server: it no longer fails over to another node. Returns {result: {available, reason, protection}}; on a server that is not protected it changes nothing and answers the same shape, with protection null.", "DISABLE_PROTECTION",
 		"Server resource id.")),
 }
 

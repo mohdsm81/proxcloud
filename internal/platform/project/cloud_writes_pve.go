@@ -99,7 +99,7 @@ func (h *Handler) pveCreate(w http.ResponseWriter, r *http.Request, u *user.User
 	case cloud.TypeLoadBalancer:
 		h.pveCreateLoadBalancer(w, r, u, proj, es, data)
 	default:
-		h.fail(w, httpx.BadRequest(fmt.Sprintf("resource type %q is not supported on a Proxmox provider", reqType)))
+		h.fail(w, httpx.BadRequest(fmt.Sprintf("resource type %q is not supported on a Proxmox provider: name the service that offers it with serviceId", reqType)))
 	}
 }
 
@@ -1331,7 +1331,7 @@ func (h *Handler) pveCreateVolume(w http.ResponseWriter, r *http.Request, u *use
 		sizeGiB = intAny(data["size"])
 	}
 	if sizeGiB <= 0 {
-		h.fail(w, httpx.BadRequest("sizeGiB is required"))
+		h.fail(w, httpx.BadRequest("sizeGiB is required: a whole number of at least 1"))
 		return
 	}
 	name, nerr := pveVolumeName(data)
@@ -1628,7 +1628,8 @@ func (h *Handler) pveFollowVolume(ctx context.Context, ps *pve.Service, es *exte
 const computeBackend = "compute backend"
 
 // pveVolumeErr maps a pve server or volume error: a refusal the caller can fix (pve.ConflictError) is
-// 409 with its message, a VM locked by a running task too, anything else is PVE failing (502, cause in the log: the raw
+// 409 with its message, a VM locked by a running task too, a snapshot the server does not have
+// (pve.NotFoundError) is 404, anything else is PVE failing (502, cause in the log: the raw
 // text names the API's address, and a proxied call names the node's).
 // vmNameErr refuses a name PVE would refuse, with what to fix: PVE's own 400 would reach the tenant as a backend failure.
 func vmNameErr(name string) *httpx.HTTPError {
@@ -1650,6 +1651,10 @@ func pveVolumeErr(err error) *httpx.HTTPError {
 	var ce *pve.ConflictError
 	if errors.As(err, &ce) {
 		return httpx.NewError(http.StatusConflict, http.StatusConflict, ce.Msg)
+	}
+	var nf *pve.NotFoundError
+	if errors.As(err, &nf) {
+		return httpx.NotFound(nf.Msg)
 	}
 	if pve.IsNodeUnreachable(err) {
 		return httpx.NewError(http.StatusConflict, http.StatusConflict, "The host of this server does not answer. Try again when it is back")
