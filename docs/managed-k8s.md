@@ -175,7 +175,11 @@ sequenceDiagram
   `resources-finalizer.argocd.argoproj.io`.
 - **Ownership marker:** ProxCloud only lists, patches and deletes objects labeled
   `app.kubernetes.io/managed-by: proxcloud`. Anything else on the management
-  cluster is invisible to it.
+  cluster is invisible to it. Two deletes reach objects without the label, which
+  Cluster API or the chart make for a cluster whose Application carries it: a worker
+  Machine ([replace](#a-worker-that-does-not-join)) and a MachineDeployment
+  ([a node group that is removed](#a-node-group-that-is-removed)). Both are held to
+  the project's namespace and to the cluster-name and node-group labels.
 - **Sync** (`syncjob.syncKamajiService`, every 15 minutes) reconciles the
   project's `KUBERNETES_CLUSTER` rows from Applications labeled with the project
   id, enriched from the TenantControlPlane and MachineDeployments.
@@ -388,8 +392,9 @@ scale-up or a new group can read READY while its nodes are still joining. A call
 compares `ready_replicas` with `count` and waits for `progress` to go. A scale-down reads READY with the lower
 `count` at once, while Cluster API still drains and deletes the machines: nothing in the cluster's row says they are
 still there, and their server rows go at a later sync of the Proxmox provider, once the VMs are gone. A removed
-group leaves the row at once as well. The Application's sync policy prunes what the chart no longer renders; not
-verified: that the group's MachineDeployments and their workers are then removed, and when.
+group leaves the row at once as well. From v0.14.1 the portal deletes its MachineDeployments after the values change
+([a node group that is removed](#a-node-group-that-is-removed)); up to v0.14.0 nothing deleted them, and the group's
+workers stayed.
 
 **READY after a change of a node group.** On a production site (2026-11-18) the row read PROGRESSING for 1 min 46 s
 to 2 min 21 s after a node group had settled (ready = count, no `progress`), three times out of three. The portal
@@ -555,7 +560,8 @@ platform installed from this release has both. **A platform on an earlier BOM (0
 upgraded to this release's BOM ([managed-services.md](managed-services.md#upgrade-between-boms)): it has neither, the
 replace action answers `502` there, and the
 Machines view shows no health check (the rest of the view works). An installer-built site gets them by applying
-`deploy/mgmt-cluster/rbac.yaml` again. `delete` on Machines is the portal's one write on Cluster API objects.
+`deploy/mgmt-cluster/rbac.yaml` again. `delete` on Machines is one of the portal's two writes on Cluster API objects
+(the other: [a node group that is removed](#a-node-group-that-is-removed)).
 **The grant is cluster-wide**: the ClusterRole lets the portal's service account delete any Machine in any
 namespace of the management cluster, also a control-plane Machine of a kubeadm cluster whose Cluster API objects
 are on that cluster (whether the platform cluster's own objects are within its reach was not checked). Only the
@@ -563,6 +569,55 @@ portal's code confines it: it deletes a Machine only in the namespace of a proje
 carries this provider's label, with that cluster's name label and a node group label, which control-plane Machines
 do not have. A deleted worker Machine is made again by its MachineSet, so the action does not lower a node group's
 count; it does take a node away until the new one is Ready.
+
+### A node group that is removed
+
+The chart renders one MachineDeployment per node group and per node of the group's image,
+`<cluster id>-<group>-<node>`. When a node group edit (`SET_NODE_GROUPS`) leaves a group out, or an edit or an upgrade
+(`UPGRADE`) moves a group to an image that is on fewer or other nodes, a MachineDeployment is no longer rendered.
+ArgoCD does not delete it: Cluster API puts an owner reference (the Cluster) on every MachineDeployment, and ArgoCD
+does not prune an owned object that left the manifests. Up to v0.14.0 the workers of a removed group therefore
+stayed, as servers of the project and on its bill, until the cluster was deleted (#667; seen on one cluster on
+2026-12-04, and again in a control run on a lab at v0.14.0: each MachineDeployment carried the owner reference, the
+Application stayed `Synced`, no longer listed the removed group's objects and started no sync in 72 minutes, and the
+worker was still running at the end).
+
+From v0.14.1 the portal deletes these objects itself, after the values change of `SET_NODE_GROUPS` and of `UPGRADE`
+(`kamaji.Service.PruneMachineDeployments`): every MachineDeployment of the cluster whose name the cluster's values,
+as they are then, do not render. Cluster API drains and deletes its machines; a worker stays in the server list, and
+is billed, until its VM is gone. The sweep also takes what an earlier removal left behind, so the first node group
+edit or upgrade of a cluster after the upgrade removes the workers of the groups removed before it. Where an upgrade
+moves a group off a node, the workers on that node are drained at once, while the ones that replace them on the other
+nodes are still being made: for a short time the group has fewer nodes, and none when the new image is on none of the
+nodes the group was on. Room for the replacements is checked before the values change only on a cluster whose chart
+places its workers (0.1.13 or later, [placement](#9-how-a-cluster-lands-on-proxmox)). On an older chart nothing checks
+it, as for every change of such a cluster: the old workers go, and the new ones come when the node has room.
+
+The delete runs before the action's answer, so a slow management cluster delays the answer, and the answer does not
+depend on it: when a delete fails, the answer is the same, the other MachineDeployments that are due are still
+deleted, the API log has a warning with the cluster's id, and the next node group edit or upgrade of that cluster
+tries again. Not deleted with the MachineDeployment: the removed group's machine and bootstrap templates and its
+MachineHealthCheck, which select nothing and go with the cluster.
+
+**Two changes of one cluster that cross.** Every change of a cluster reads its Application and writes all of it back,
+without checking that it changed in between; only node group edits and upgrades wait for each other. A change that
+read the values before a node group was removed, and writes after the delete, puts the group back into the values.
+Up to v0.14.0 that lost the removal and touched no worker. From v0.14.1 the group's MachineDeployment is deleted by
+then: its workers are drained, and the values render the group again, so new workers are due in their place. The
+window is the time between the other change's read and its write. The crossing was seen in a test with the write
+held; what follows it was not run on a lab. Not fixed in v0.14.1.
+
+**RBAC.** The delete needs `delete` on `machinedeployments.cluster.x-k8s.io`. `deploy/mgmt-cluster/rbac.yaml` and
+chart `proxcloud-platform` 0.1.4 grant it; apply the file again on an installer-built site. On a management cluster
+whose ClusterRole is older, the delete answers 403 and a removed group keeps its workers, as before v0.14.1. **The
+grant is cluster-wide**, like the one on Machines: the ClusterRole lets the portal's service account delete any
+MachineDeployment in any namespace of the management cluster. Only the portal's code confines it: the Application
+must carry this provider's label and the project's, and is not being deleted; the object is in the project's
+namespace and carries that cluster's name label and a node group label; its name is one the values do not render;
+and nothing is deleted when the values render no MachineDeployment or hold a group with an image entry that is not
+`<node>=<vmid>` (the chart renders nothing for such values, so nothing would replace the object).
+`TestPruneMachineDeployments` holds these against the chart's own render, and
+`TestNodeGroupEditDeletesTheMachineDeploymentsItNoLongerRenders` through the route. Not run on a lab yet.
 
 ## 4. Billing
 
@@ -710,12 +765,12 @@ What it does not do:
 - **Local volumes at scale-down.** Removing a group's last replica on a node leaves the PersistentVolumes on that
   node's storage behind: their pods cannot start elsewhere. The order above empties a node last, the console warns
   when a group is scaled below the number of hosts it runs on, and PersistentVolumes are not read.
-- **A node dropped from the image string gets no surge.** The chart no longer renders that node's MachineDeployment,
-  and the Application's sync policy prunes: the MachineDeployment and its workers are to be deleted when the edit
-  syncs, not surge-first, while their replacements are being built on other nodes. Not verified: that a
-  MachineDeployment the chart no longer renders, and its workers, are removed then. Room for the replacements is
-  checked before the edit is written. Publishing a version on fewer nodes than the current one therefore asks for
-  that move at each cluster's next upgrade or node group edit.
+- **A node dropped from the image string loses its workers at once.** From v0.14.1 the portal deletes that node's
+  MachineDeployment after the values change ([a node group that is removed](#a-node-group-that-is-removed)), so its
+  workers are drained and deleted at once, not surge-first; their replacements are being built on other nodes at the
+  same time. Up to v0.14.0 nothing deleted it (ArgoCD does not prune it), and those workers stayed. Room for the
+  replacements is checked before the edit is written. Publishing a version on fewer nodes than the current one
+  therefore moves workers at each cluster's next upgrade or node group edit.
 - **Nodes whose storage has another name.** One storage name per cluster: a node where it is not active gets no
   replica.
 - **No capacity check** for a flavor changed in place (every worker of the group is replaced where it is) or for the

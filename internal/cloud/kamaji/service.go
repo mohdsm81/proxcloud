@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -709,6 +710,80 @@ func (s *Service) UnreadyReplicas(ctx context.Context, projectID, clusterID stri
 		out[group][node] = max(want-ready, 0)
 	}
 	return out, nil
+}
+
+// PruneMachineDeployments deletes the MachineDeployments of a cluster that its values no longer render, and returns
+// their names. Cluster API puts an owner reference (the Cluster) on every MachineDeployment, and ArgoCD does not prune
+// an owned object that left the manifests: a node group taken out of the values kept its workers until the cluster
+// was deleted. The chart renders one MachineDeployment per group and per image pin, <cluster>-<group>-<node>, so the
+// pin that leaves a kept group goes as well. Cluster API drains and deletes the machines of a deleted one.
+//
+// The ClusterRole lets the account delete any MachineDeployment; what this may delete is held here: the namespace of
+// the cluster's project, the cluster-name and node-group labels compared again on each object, and only a name that
+// the Application's values, as they are now, do not render. Values that render none, or a group whose names cannot be
+// told, delete nothing: the chart fails the whole render for an image entry that is not <node>=<vmid>, and makes no
+// replacement then.
+//
+// A delete that fails does not stop the others: the names that went are returned with the errors of the rest, joined.
+func (s *Service) PruneMachineDeployments(ctx context.Context, projectID, clusterID string) ([]string, error) {
+	app, err := s.api.GetApplication(ctx, s.cfg.ArgoNamespace, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	if app == nil || !managedBy(app) || digStr(app, "metadata", "labels", LabelService) != s.serviceID ||
+		digStr(app, "metadata", "labels", LabelProject) != projectID || dig(app, "metadata", "deletionTimestamp") != nil {
+		return nil, nil
+	}
+	values, _ := dig(app, "spec", "source", "helm", "valuesObject").(map[string]any)
+	rendered := map[string]bool{}
+	for _, g := range GroupPlacements(values) {
+		nodes, ok := chartImageNodes(g.Image)
+		if g.Name == "" || !ok {
+			return nil, nil
+		}
+		for _, node := range nodes {
+			rendered[clusterID+"-"+g.Name+"-"+node] = true
+		}
+	}
+	if len(rendered) == 0 {
+		return nil, nil
+	}
+	ns := NamespaceFor(projectID)
+	mds, err := s.api.ListMachineDeployments(ctx, ns, labelClusterName+"="+clusterID)
+	if err != nil {
+		return nil, err
+	}
+	var gone []string
+	var errs []error
+	for _, md := range mds {
+		name := digStr(md, "metadata", "name")
+		// The labels are compared again: the selector is the API server's word, the delete below is ours.
+		if name == "" || rendered[name] || digStr(md, "metadata", "labels", labelClusterName) != clusterID ||
+			digStr(md, "metadata", "labels", labelNodeGroup) == "" || dig(md, "metadata", "deletionTimestamp") != nil {
+			continue
+		}
+		if err := s.api.DeleteCR(ctx, capiGroup, capiVersion, "machinedeployments", ns, name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		gone = append(gone, name)
+	}
+	return gone, errors.Join(errs...)
+}
+
+// chartImageNodes lists the nodes of an image string as the chart reads it, and reports whether the chart renders it:
+// every comma-separated entry must be <node>=<vmid> (node-groups.yaml fails the render otherwise). ImageNodes skips
+// an entry it cannot read, which is right for placing and wrong for telling what is rendered.
+func chartImageNodes(image string) ([]string, bool) {
+	var nodes []string
+	for _, pin := range strings.Split(image, ",") {
+		kv := strings.Split(pin, "=")
+		if len(kv) != 2 || kv[0] == "" || kv[1] == "" || strings.ContainsFunc(pin, unicode.IsSpace) {
+			return nil, false
+		}
+		nodes = append(nodes, kv[0])
+	}
+	return nodes, true
 }
 
 // SetChartVersion re-pins the cluster's Application onto a chart version (the "platform

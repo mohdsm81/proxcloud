@@ -1,10 +1,13 @@
 package kamaji
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -302,5 +305,145 @@ func TestChartMachineHealthCheck(t *testing.T) {
 		if out, err := exec.Command("helm", "template", "c", "../../../deploy/charts/proxmox-kamaji-cluster", "-f", f).CombinedOutput(); err == nil || !strings.Contains(string(out), "machineHealthCheck.") {
 			t.Errorf("%q rendered: %v\n%.300s", bad, err, out)
 		}
+	}
+}
+
+// PruneMachineDeployments tells from the values alone which MachineDeployments the chart renders, and deletes the
+// others. Its names must be the chart's own, or it would delete one that is still rendered: here the objects on the
+// management cluster are the chart's render of the values, and nothing of it may go. Then what may never go: an object
+// of another cluster or without the node-group label, anything when the values render no MachineDeployment or name a
+// group it cannot read, and anything of an Application that is not this provider's cluster of this project. A group it
+// cannot read is also one whose image has a single entry the chart refuses: the chart then renders nothing at all, so
+// the object on the node of that entry has no replacement.
+func TestPruneMachineDeployments(t *testing.T) {
+	ctx := context.Background()
+	const id, project = "pc-c-1", "p1"
+	workers := fmt.Sprintf(placementGroup, "workers", "pve1=9201,pve2=9202", 3)
+	batch := fmt.Sprintf(placementGroup, "batch", "pve1=9201,pve3=9203", 1) // one pin gets 0 replicas, and is rendered
+	values := func(groups string) map[string]any {
+		var v map[string]any
+		if err := yaml.Unmarshal([]byte(placementValues(groups)), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	app := func(v map[string]any) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": id, "namespace": "argocd", "labels": map[string]any{
+				LabelManagedBy: ManagedByValue, LabelService: "svc-1", LabelProject: project}},
+			"spec": map[string]any{"source": map[string]any{"helm": map[string]any{"valuesObject": v}}},
+		}
+	}
+	var rendered []map[string]any
+	for _, o := range renderedObjects(t, helmTemplate(t, id, NamespaceFor(project), placementValues(workers+batch))) {
+		if o["kind"] == "MachineDeployment" {
+			rendered = append(rendered, o)
+		}
+	}
+	if len(rendered) != 4 {
+		t.Fatalf("the chart rendered %d MachineDeployments, want one per group and pin (4)", len(rendered))
+	}
+	stray := func(name string, labels map[string]any) map[string]any {
+		return map[string]any{"metadata": map[string]any{"name": name, "labels": labels}}
+	}
+	others := []map[string]any{
+		stray("pc-c-2-batch-pve1", map[string]any{labelClusterName: "pc-c-2", labelNodeGroup: "batch"}),
+		stray(id+"-byhand-pve1", map[string]any{labelClusterName: id}),
+		stray(id+"-nolabels-pve1", map[string]any{}),
+		{"metadata": map[string]any{"name": id + "-leaving-pve1", "deletionTimestamp": "2026-12-04T00:00:00Z",
+			"labels": map[string]any{labelClusterName: id, labelNodeGroup: "leaving"}}},
+	}
+	prune := func(a map[string]any, serviceID, projectID string) []string {
+		t.Helper()
+		api := newFakeAPI()
+		api.apps["argocd/"+id] = a
+		api.mds = append(append([]map[string]any{}, rendered...), others...)
+		gone, err := NewWithAPI(api, testCfg(), serviceID).PruneMachineDeployments(ctx, projectID, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{}
+		for _, name := range gone {
+			want = append(want, "machinedeployments:"+NamespaceFor(projectID)+"/"+name)
+		}
+		if !slices.Equal(api.deleted, want) {
+			t.Errorf("deleted %v, reported %v", api.deleted, gone)
+		}
+		slices.Sort(gone)
+		return gone
+	}
+	type row struct {
+		name               string
+		app                map[string]any
+		service, projectID string
+		want               []string
+	}
+	cases := []row{
+		{"the values the chart rendered: nothing goes", app(values(workers + batch)), "svc-1", project, nil},
+		{"a group left the values", app(values(workers)), "svc-1", project, []string{id + "-batch-pve1", id + "-batch-pve3"}},
+		{"a pin left a kept group", app(values(fmt.Sprintf(placementGroup, "workers", "pve2=9202", 3) + batch)), "svc-1", project, []string{id + "-workers-pve1"}},
+		{"values that render no MachineDeployment", app(values("")), "svc-1", project, nil},
+		{"no values", app(nil), "svc-1", project, nil},
+		{"a group whose image names no node", app(values(workers + fmt.Sprintf(placementGroup, "batch", "", 1))), "svc-1", project, nil},
+		{"another provider's Application", app(values(workers)), "svc-2", project, nil},
+		{"another project's Application", app(values(workers)), "svc-1", "p2", nil},
+		{"no Application", nil, "svc-1", project, nil},
+		{"an Application that is being deleted", func() map[string]any {
+			a := app(values(workers))
+			a["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-04T00:00:00Z"
+			return a
+		}(), "svc-1", project, nil},
+		{"an Application without the managed-by label", func() map[string]any {
+			a := app(values(workers))
+			delete(a["metadata"].(map[string]any)["labels"].(map[string]any), LabelManagedBy)
+			return a
+		}(), "svc-1", project, nil},
+		// The chart renders this one, under a name with the space in it: the object on pve2 is not that name's.
+		{"an image entry with a space", app(values(fmt.Sprintf(placementGroup, "workers", "pve1=9201, pve2=9202", 3) + batch)), "svc-1", project, nil},
+	}
+	// One entry of one group's image that is not <node>=<vmid>: the chart fails the render of the whole cluster.
+	for _, image := range []string{"pve1=9201,pve2", "pve1=9201,", "pve1=9201;pve2=9202"} {
+		groups := fmt.Sprintf(placementGroup, "workers", image, 3) + batch
+		f := filepath.Join(t.TempDir(), "values.yaml")
+		if err := os.WriteFile(f, []byte(placementValues(groups)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("helm", "template", id, "../../../deploy/charts/proxmox-kamaji-cluster", "-f", f).CombinedOutput(); err == nil || !strings.Contains(string(out), "is not <node>=<vmid>") {
+			t.Errorf("image %q rendered: %v\n%.300s", image, err, out)
+		}
+		cases = append(cases, row{"an image entry the chart refuses: " + image, app(values(groups)), "svc-1", project, nil})
+	}
+	for _, c := range cases {
+		if got := prune(c.app, c.service, c.projectID); !slices.Equal(got, c.want) {
+			t.Errorf("%s: deleted %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// One delete that fails for its own reason must not keep the others: their workers would stay, and be billed, until
+// the cluster's next node group edit or upgrade. The names that went come back with the error of the one that did not.
+func TestPruneGoesOnPastADeleteThatFailed(t *testing.T) {
+	const id, project = "pc-c-1", "p1"
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(placementValues(fmt.Sprintf(placementGroup, "workers", "pve1=9201", 1))), &values); err != nil {
+		t.Fatal(err)
+	}
+	api := newFakeAPI()
+	api.apps["argocd/"+id] = map[string]any{
+		"metadata": map[string]any{"name": id, "labels": map[string]any{LabelManagedBy: ManagedByValue, LabelService: "svc-1", LabelProject: project}},
+		"spec":     map[string]any{"source": map[string]any{"helm": map[string]any{"valuesObject": values}}},
+	}
+	for _, group := range []string{"batch", "gpu", "spot", "workers"} {
+		api.mds = append(api.mds, map[string]any{"metadata": map[string]any{"name": id + "-" + group + "-pve1",
+			"labels": map[string]any{labelClusterName: id, labelNodeGroup: group}}})
+	}
+	refused := errors.New("its own reason")
+	api.deleteErr = map[string]error{id + "-batch-pve1": refused}
+	gone, err := NewWithAPI(api, testCfg(), "svc-1").PruneMachineDeployments(context.Background(), project, id)
+	if want := []string{id + "-gpu-pve1", id + "-spot-pve1"}; !slices.Equal(gone, want) {
+		t.Errorf("deleted %v, want %v", gone, want)
+	}
+	if !errors.Is(err, refused) || !strings.Contains(fmt.Sprint(err), id+"-batch-pve1") {
+		t.Errorf("error %v, want the refused delete with the object's name", err)
 	}
 }
