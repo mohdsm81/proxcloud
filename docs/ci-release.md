@@ -18,7 +18,7 @@ artifacts and later controlled PVE template canaries remain separate steps. Read
 |---|---|---|
 | `test.yml` | PRs targeting `main` (only the jobs the changed files can affect: [What runs when](#what-runs-when)); the merge queue (`merge_group`); pushes to `main`; nightly schedule, or the same nightly run started by hand (`workflow_dispatch`) | Hosted Go unit/integration tests, both SPA build/smoke tests, installer syntax/tests, credential-free Packer validation and offline image-pipeline tests, naming gates; required check `test-gate`. The nightly run loops every real-guest test 20 times ([The nightly run](#the-nightly-run)). Not triggered by release tags. |
 | `security-scan.yml` | PRs targeting `main` (only the scans the changed files can affect: [What runs when](#what-runs-when)); the merge queue (the same, for the group's changes); pushes to `main`; daily schedule; manual dispatch | Exact-head Trivy 0.76.2 scans of lockfiles, six local product images, eleven non-GPU template outputs, thirteen raw upstream bases (report-only) and a nondefault controlled-base prototype; required `security-gate` job and a PR summary comment. Nothing is pushed. Not triggered by release tags. |
-| `docker.yml` | PRs to `main`, the merge queue, `main` pushes, `v*` tags, manual dispatch | Job `bom-verify` runs first; on a tag it is the [platform BOM release gate](#platform-bom-verification-and-release-gate) and [the nightly gate](#the-nightly-run), and the builds wait for it. Required check `docker-gate`; a merge queue run builds like a PR and pushes nothing. PRs build, without pushing, those of the five images whose sources they change ([What runs when](#what-runs-when)). Image-relevant `main` pushes publish `dev-<7-char-sha>`; docs/chart-only changes can skip. Tags publish exact image tags; manual dispatch pushes `dev-<sha>` or `dev-<suffix>`. Every image is scanned with the gate of `security-scan.yml` before it is pushed ([the build cache](#the-build-cache-of-the-product-images)). Hosted runner. |
+| `docker.yml` | PRs to `main`, the merge queue, `main` pushes, `v*` tags, manual dispatch | Job `bom-verify` runs first; on a tag it is the [platform BOM release gate](#platform-bom-verification-and-release-gate) and [the nightly gate](#the-nightly-run), and the builds wait for it. Required check `docker-gate`; a merge queue run builds like a PR and pushes nothing. PRs build, without pushing, those of the five images whose sources they change ([What runs when](#what-runs-when)). Image-relevant `main` pushes publish `dev-<7-char-sha>`; docs/chart-only changes can skip. Tags publish exact image tags, and after the Release the job `release-issues` comments on the issues it fixes ([What a release does to issues](#what-a-release-does-to-issues)); manual dispatch pushes `dev-<sha>` or `dev-<suffix>`. Every image is scanned with the gate of `security-scan.yml` before it is pushed ([the build cache](#the-build-cache-of-the-product-images)). Hosted runner. |
 | `helm.yml` | Chart-path PRs to `main`; app or managed-chart tags | PR lint/render only. App `v*` publishes `proxcloud`; `database-cluster-v*`, `proxmox-kamaji-cluster-v*`, `proxcloud-platform-v*` and `proxcloud-sandbox-v*` publish their independent charts. Hosted runner; no publication on ordinary merge. |
 | `charts-mirror.yml` | PRs to `main` that touch the mirror manifest, the BOM, the script or its tests; `charts-mirror-v*` tags | PR runs the script's tests and a dry run with a read-only token: every third-party chart of the BOM is fetched, verified against its pin and packaged, nothing is pushed. A tag on a commit of `main` pushes each chart version that [the chart mirror](#chart-mirror) definitely does not serve yet to `ghcr.io/mutex-solutions/charts-mirror`, does not push over a served version, and records the digests. That is a rule of the script, not of the registry; see [limits of the gate](#limits-of-the-gate). Hosted runner. |
 | `bom-verify.yml` | PRs to `main` that touch `deploy/platform/**` or the script; weekly schedule; manual dispatch | Compares every pin of the platform BOM, and of each [previous BOM](#previous-boms), with its registry by anonymous pull; on a release PR (the BOM's `release` is not `-dev`) with `--release`, the tag's gate before the tag. Never a required check (it has a `paths` filter). Read-only token, no secret, nothing is pushed. Hosted runner. |
@@ -124,8 +124,9 @@ Three checks are meant to be required on `main`, one per workflow: `security-gat
 settings of [The merge flow](#the-merge-flow) are applied, the ruleset `require-security-gate`
 requires `security-gate` alone. Each gate job runs on every pull request and merge queue run
 (`if: always()`), so its check is never left waiting, and `needs` every other job of its workflow
-except the ones that only report on it (`nightly-issue`; `full-scan-issue` and the two comment
-jobs of `security-scan.yml`). `.github/scripts/tests/test_ci_gates.py` (job `installer`) fails
+except the ones that come after it and judge nothing of a change (`nightly-issue`;
+`full-scan-issue` and the two comment jobs of `security-scan.yml`; `release-issues` of
+`docker.yml`). `.github/scripts/tests/test_ci_gates.py` (job `installer`) fails
 when a job is missing from its gate's `needs`, and when `changes` has no output under a needed
 job's name (`-` as `_`) that the job's `if` reads, or the literal `'true'` for a job that always
 runs (`rebrand-gate`, `bom-verify`). A shard of a matrix is never a required check: the gate
@@ -221,8 +222,8 @@ database, so a new CVE in a sandbox template showed up on the next pull request 
   touched.
 - a full scan of `main` (push, schedule or manual run) that fails opens the issue
   `security-scan: the full scan of main fails` with a link to the run, or adds a comment to it
-  while it is open (job `full-scan-issue`, the only job with `issues: write`; it runs no
-  repository file). A person closes the issue. **It blocks nothing**: no pull request and no
+  while it is open (job `full-scan-issue`, the only job of `security-scan.yml` with
+  `issues: write`; it runs no repository file). A person closes the issue. **It blocks nothing**: no pull request and no
   `v*` tag waits for a green full scan. `docker.yml` does not read the scan result on a tag,
   and `security-scan.yml` has never run on tags; `docker.yml` scans each image it is about to
   push itself, with the same Trivy release and gate (below).
@@ -558,7 +559,10 @@ registry or cluster; they are not CI verification steps.
 
 Normal test/container/chart CI does not need a manually created GHCR PAT, PVE
 credential or kubeconfig. GitHub supplies `GITHUB_TOKEN`; publish jobs request
-`packages: write`, and release creation requests `contents: write`. Keep the
+`packages: write`, and release creation requests `contents: write`. Three jobs request
+`issues: write` and nothing else to write: `nightly-issue` of `test.yml`, `full-scan-issue`
+of `security-scan.yml`, and `release-issues` of `docker.yml`, which runs after the Release
+of a tag ([What a release does to issues](#what-a-release-does-to-issues)). Keep the
 repository token default read-only and grant only necessary job permissions.
 Existing packages must grant the workflow repository access. A public repository
 does not automatically make every newly created GHCR package public: verify each
@@ -3156,6 +3160,87 @@ The Releases `v0.8.0`, `v0.8.1` and `v0.8.2` were created from their changelog
 sections. Their files are in `docs/releases/`, written afterwards; a published
 Release is changed by hand (`gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md`
 replaces the whole body, the generated list included), not by a workflow.
+
+## What a release does to issues
+
+A merge into a release branch closes no issue: GitHub reads `Closes #n` only at a merge
+into the default branch. The release does it instead. When the tag of a release has
+created its GitHub Release, the job `release-issues` of `docker.yml` runs
+`.github/scripts/release_issue_comments.py`, which writes to the issues that the pull
+requests of the release name:
+
+| The pull request says | Candidate `vX.Y.Z-rc.N` | Stable release `vX.Y.Z` |
+|---|---|---|
+| `Closes #n`, `Fixes #n` or `Resolves #n`, or the issue is linked to it on GitHub | Comment: "The fix for this issue is in release candidate vX.Y.Z-rc.N" | Comment: "Fixed in release vX.Y.Z", and the issue is closed as completed |
+| `Refs #n` or `Part of #n` | Comment: "A part of the fix for this issue is in release candidate vX.Y.Z-rc.N" | Comment: "Partly fixed in release vX.Y.Z"; the issue stays open |
+
+Each comment links the Release page and lists the pull requests.
+
+How to write a pull request so that the release picks it up:
+
+- Name the issue in the pull request body: `Closes #n` when the change fixes it, `Refs #n`
+  when it fixes a part of it. An issue that the change only belongs to is named without a
+  keyword (`see #n`), or the release announces it as partly fixed. The squash commit
+  message is read too.
+  The script does not read Markdown itself: it reads both texts as GitHub renders them.
+  An issue counts where GitHub shows the number as the link of an issue of this
+  repository and the keyword is plain text directly before it, on the same line. So
+  nothing is read in code, in an HTML comment or in the text of a link, and a number that
+  is a pull request or names nothing is not read. `**Closes** #n` and `Closes **#n**` are
+  not read either: write the keyword and the number plain.
+- One closing keyword for each issue, as GitHub wants it: `Closes #1, closes #2`. `Refs`
+  takes a list: `Refs #1, #2 and #3`.
+- Merge it as a pull request. The script asks GitHub for the pull request of each commit
+  of the release and keeps the merged one whose merge commit it is; the commit subject is
+  not read. A commit that has none, pushed or picked onto the branch by hand, is listed in
+  the job log (`commit <id>: no merged pull request, not read`) and what it names is not
+  read.
+- Write the keyword before the merge. When the pull request was edited after its merge
+  and its author is not an owner, a member or a collaborator of the repository, the body
+  and the issues GitHub links to it are not read: the commit message alone is, and the
+  job log names the pull request.
+- A pull request into `main` with `Closes #n` still closes its issue at the merge, as
+  GitHub always did. The issue gets the comments of the releases all the same.
+
+The rules of the script:
+
+- **Which commits.** Those of the tag that the previous release did not hold, the commits
+  a merge commit brought in included (a fix reaches `main` through the forward merge of a
+  release branch). The previous release of a candidate is the candidate before it of the
+  same version, and for the first one the newest stable release among its ancestors. The
+  previous release of a stable release is the newest stable release among its ancestors,
+  so a final names the fixes of its candidates again.
+- **One comment for each issue and release.** A hidden marker in the comment names the tag
+  and the pull requests. A second run for the same tag writes no second comment.
+- **A fix is announced as fixed once.** A fix of `v0.14.1` reaches `v0.15.0` through the
+  forward merge. When an earlier stable release already announced a pull request on an
+  issue, a later release does not announce it again.
+- **Only issues of this repository.** A number that is a pull request, or an issue of
+  another repository, is skipped.
+- **A reopened issue is not closed again.** When somebody reopened the issue, after a
+  merge into `main` closed it or after a run for this release did, a stable release
+  writes its comment and leaves the issue open, and the job log says "it was reopened and
+  stays open". GitHub keeps an issue as reopened until it is closed again, so this also
+  holds for an issue that was reopened long before the fix: close it by hand.
+- **Reads first, writes after.** Every issue is read before the first comment is written,
+  and an issue is commented before it is closed.
+
+The job is not part of `docker-gate` and comes after it. When it fails, the run of the tag
+is red, and the images, the chart and the Release stay as they are. The token of the job
+can write issues and nothing else. To see what a release would write, or to finish the
+work after a failed job, run the script from a clone that has every tag
+(`git fetch origin --tags`). A run takes about a second for each pull request of the
+release, because GitHub renders each commit message:
+
+```sh
+export GITHUB_REPOSITORY=mutex-solutions/proxcloud GH_TOKEN="$(gh auth token)"
+python3 .github/scripts/release_issue_comments.py --dry-run vX.Y.Z   # prints, writes nothing
+python3 .github/scripts/release_issue_comments.py vX.Y.Z             # comments and closes
+```
+
+A run closes an open issue that already has the "Fixed in" comment of its release: it
+takes it for work a failed run left. `v0.14.0` and the releases before it were published
+without this job, and their issues have no such comment.
 
 ## Current release-gate limitations
 
