@@ -2,7 +2,8 @@
 """The required checks and the merge queue: each gate judges every job of its workflow, a merge queue run publishes
 nothing and opens no issue, the disarm workflow checks nothing out, and bom-verify.yml runs --release on
 a release pull request without becoming a check the queue could wait for. A release line (release/vX.Y) is checked
-as main is, and writes no cache.
+as main is, and writes no cache; release-base.yml judges the base of a pull request into a line, after a change of
+the base too.
 
 Uses the installer lane's Python/PyYAML; no network, no GitHub API.
 """
@@ -32,13 +33,14 @@ def needs_of(job):
     return [needs] if isinstance(needs, str) else needs
 
 
-# workflow -> (its required check, the jobs that report on the gate after it and judge nothing of a change).
+# workflow -> (its required check, the jobs that come after the gate and judge nothing of a change: they report on
+# it, or on the release the tag published).
 # The branches whose red nightly run or failed full scan opens an issue: main and the release lines.
 ISSUE_BRANCHES = "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))"
 
 GATES = {
-    "test.yml": ("test-gate", {"nightly-issue"}),
-    "docker.yml": ("docker-gate", set()),
+    "test.yml": ("test-gate", {"nightly-issue", "forward-notice"}),
+    "docker.yml": ("docker-gate", {"release-issues"}),
     "security-scan.yml": ("security-gate", {"full-scan-issue", "render-comment", "comment"}),
 }
 
@@ -46,7 +48,7 @@ GATES = {
 class GateWiringTests(unittest.TestCase):
     def test_every_job_is_judged_by_its_gate(self):
         # ci_changes.gate judges only the jobs in `needs`: a job left out (a new shard, a new test job) would be
-        # outside the required check, and nobody would notice. A job may stay out only by reporting on the gate.
+        # outside the required check, and nobody would notice. A job may stay out only when it comes after the gate.
         for name, (gate, after) in GATES.items():
             with self.subTest(workflow=name):
                 jobs = workflow(name)["jobs"]
@@ -175,7 +177,8 @@ class MergeQueueTests(unittest.TestCase):
         for name in GATES:
             for job_name, job in workflow(name)["jobs"].items():
                 if "write" in str(job.get("permissions", {})):
-                    self.assertIn(job_name, {"nightly-issue", "build", "release", "full-scan-issue", "comment"},
+                    self.assertIn(job_name, {"nightly-issue", "build", "release", "release-issues",
+                                             "full-scan-issue", "comment"},
                                   f"{name}: {job_name} writes; show here that a merge queue run cannot reach it")
 
     def test_the_nightly_issue_names_the_verdict_the_tag_gate_reads(self):
@@ -187,6 +190,34 @@ class MergeQueueTests(unittest.TestCase):
         self.assertNotIn("${{", step["run"])
 
 
+class ReleaseIssuesTests(unittest.TestCase):
+    def test_the_issues_are_written_after_the_release_and_block_nothing(self):
+        jobs = workflow("docker.yml")["jobs"]
+        job = jobs["release-issues"]
+        # Only when this run published the Release (a tag push: `release` runs on nothing else, so a pull request
+        # and a merge queue run never reach it), and after the gate: no job waits for it.
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release.result == 'success' }}")
+        self.assertEqual(set(needs_of(job)), {"release", "docker-gate"})
+        self.assertEqual(jobs["release"]["if"], "needs.changes.outputs.release == 'true'")
+        for name, other in jobs.items():
+            self.assertNotIn("release-issues", needs_of(other), name)
+        # The one token of the workflow that writes issues, and it writes nothing else.
+        self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
+        for name, other in jobs.items():
+            if name != "release-issues":
+                self.assertNotIn("issues", [key for key, value in other.get("permissions", {}).items()
+                                            if value == "write"], name)
+        checkout, comment = job["steps"]
+        self.assertEqual(checkout["with"], {"fetch-depth": 0, "persist-credentials": False})  # history and tags
+        self.assertEqual(comment["run"], "python3 .github/scripts/release_issue_comments.py")
+        self.assertEqual(comment["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertNotIn("continue-on-error", str(job))  # a failure is a red run
+        # The script's tests run where the other script tests run.
+        installer = next(step for step in workflow("test.yml")["jobs"]["installer"]["steps"]
+                         if step.get("name") == "Check the installer")
+        self.assertIn(".venv/bin/python ../.github/scripts/tests/test_release_issue_comments.py", installer["run"])
+
+
 class ReleaseLineTests(unittest.TestCase):
     def test_every_workflow_that_checks_pull_requests_into_main_checks_them_into_a_release_line(self):
         # A workflow whose pull_request filter names main only reports nothing on a pull request into release/vX.Y:
@@ -195,7 +226,7 @@ class ReleaseLineTests(unittest.TestCase):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             on = workflow(path.name)["on"]
             branches = (on.get("pull_request") or {}).get("branches") if isinstance(on, dict) else None
-            if branches:
+            if branches and path.name != "release-base.yml":  # it judges pull requests into a line only (below)
                 self.assertEqual(branches, ["main", "release/**"], path.name)
                 checked.append(path.name)
         self.assertEqual(len(checked), 11, checked)
@@ -236,6 +267,79 @@ class ReleaseLineTests(unittest.TestCase):
         self.assertEqual(job["steps"][1]["env"], {"BASE_REF": "${{ github.base_ref }}",
                                                   "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
                                                   "HEAD_SHA": "${{ github.event.pull_request.head.sha }}"})
+
+
+    def test_a_new_line_is_judged_at_its_cut_and_the_notice_of_main_judges_nothing(self):
+        jobs = workflow("test.yml")["jobs"]
+        # The cut: one more step of base-check, so of test-gate, on the push that creates a release branch only.
+        # A pull request never runs it, so no required check of a pull request can turn red by it.
+        cut = jobs["base-check"]["steps"][2]
+        self.assertEqual(len(jobs["base-check"]["steps"]), 3)
+        self.assertEqual(cut["if"], "github.event_name == 'push' && github.event.created && "
+                                    "startsWith(github.ref, 'refs/heads/release/')")
+        self.assertEqual(cut["run"], "python3 .github/scripts/release_policy.py older")
+        self.assertNotIn("continue-on-error", cut)
+        # The notice: after the gate and in no `needs` (GateWiringTests), for main only, with the workflow's read
+        # token, and its failure fails nothing. The script exits 0 whatever it finds (test_release_policy.py).
+        notice = jobs["forward-notice"]
+        self.assertEqual(notice["if"], "${{ !cancelled() && ((github.event_name == 'pull_request' && "
+                                       "github.base_ref == 'main') || (github.event_name == 'push' && "
+                                       "github.ref == 'refs/heads/main')) }}")
+        self.assertIs(notice["continue-on-error"], True)
+        self.assertEqual(needs_of(notice), ["test-gate"])
+        self.assertNotIn("permissions", notice)
+        self.assertEqual(notice["steps"][0]["with"], {"fetch-depth": 0, "persist-credentials": False})
+        self.assertEqual([step.get("run") for step in notice["steps"][1:]],
+                         ["python3 .github/scripts/release_policy.py notice"])
+        for name, job in jobs.items():
+            self.assertNotIn("forward-notice", needs_of(job), name)
+
+
+class ReleaseBaseTests(unittest.TestCase):
+    """release-base.yml: the base check under a check name of its own, started by a change of the base too."""
+
+    def setUp(self):
+        self.flow = workflow("release-base.yml")
+        self.job = self.flow["jobs"]["release-base-check"]
+
+    def test_it_starts_on_a_change_of_the_base_and_only_for_a_pull_request_into_a_line(self):
+        # `edited` is the event of a base change. A run against main gives no result under this name, so the
+        # required check holds a pull request moved to a line until a run against a line reports. pull_request
+        # only: a read token, no secret, and no pull_request_target.
+        self.assertEqual(self.flow["on"], {"pull_request": {"branches": ["release/**"],
+                                                            "types": ["opened", "synchronize", "reopened", "edited"]}})
+        self.assertEqual(self.flow["permissions"], {"contents": "read"})
+        self.assertEqual(self.flow["concurrency"], {"group": "release-base-${{ github.event.pull_request.number }}",
+                                                    "cancel-in-progress": True})
+
+    def test_its_one_job_has_the_required_name_and_is_never_skipped(self):
+        # The ruleset of the release lines names the check `release-base-check`: a renamed job would leave every
+        # pull request into a line waiting. A skipped job passes a required check, so nothing may skip this one.
+        self.assertEqual(list(self.flow["jobs"]), ["release-base-check"])
+        self.assertEqual(self.job["name"], "release-base-check")
+        for key in ("if", "needs", "permissions", "continue-on-error", "strategy"):
+            self.assertNotIn(key, self.job)
+        for step in self.job["steps"]:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+
+    def test_it_runs_the_check_of_test_yml_and_refuses_a_base_that_is_no_line(self):
+        ours, theirs = self.job["steps"], workflow("test.yml")["jobs"]["base-check"]["steps"]
+        self.assertEqual(len(ours), 2)
+        self.assertEqual(ours[0], theirs[0])  # the same checkout: full history, no credentials kept
+        self.assertEqual(ours[1]["env"], theirs[1]["env"])
+        self.assertNotIn("${{", ours[1]["run"], "event values go through env, never into the script")
+        lines = [line.strip() for line in ours[1]["run"].strip().splitlines()]
+        self.assertEqual(lines[-1], theirs[1]["run"])
+        # release_policy.py passes a base that is no release line; under this name that would read as judged.
+        self.assertEqual(lines[:2], ['case "$BASE_REF" in', "release/*) ;;"])
+        self.assertRegex(lines[2], r"^\*\) echo \"::error::.*\"; exit 1 ;;$")
+        self.assertEqual(lines[3], "esac")
+
+    def test_no_gate_workflow_starts_on_edited(self):
+        # With `edited` there, a title edit would start the whole run again, or put skipped jobs over a red gate.
+        for name in GATES:
+            self.assertNotIn("types", workflow(name)["on"]["pull_request"], name)
 
 
 class DisarmTests(unittest.TestCase):

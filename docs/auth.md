@@ -14,7 +14,13 @@ that provider).
 At startup the API discovers each configured realm's OIDC metadata in the
 background, so the service never blocks on an unreachable issuer. Until discovery
 succeeds a realm's verifier is `nil` and tokens for that realm are rejected `401`.
-See `internal/oidc/oidc.go` (`Discover`) and `pkg/auth/auth.go` (`SetRealms`).
+A realm that did not answer is asked again after 1, 2 and 4 seconds, then every 4
+seconds for two minutes, then after 8 and 16 seconds and every 30 seconds from
+there on (each wait up to a fifth shorter, so that replicas do not ask together).
+A realm found starts the short waits again for the ones still missing, and is not
+asked again itself. The log has one `oidc issuer discovery failed` line per realm
+and cause, not one per try, and one `oidc realm discovered` line per realm.
+See `internal/oidc/oidc.go` (`DiscoverUntilFound`) and `pkg/auth/auth.go` (`SetRealms`).
 
 Token validation enforces **issuer + signature + expiry**. The client-ID check is
 intentionally relaxed (`SkipClientIDCheck`) because public-client tokens carry
@@ -370,6 +376,7 @@ vary by auth), but no credential is required.
 | `/error` | Error rendering |
 | `/api/v1/platform-configuration/default` | Bootstrap config for the login page |
 | `/.well-known/oauth-protected-resource` | RFC 9728 resource metadata for MCP |
+| `/.well-known/oauth-protected-resource/mcp` | The same document, at the RFC 9728 form with the resource's path |
 | `/api/v1/admin/billing/configuration/countries` | Public reference data |
 | `/api/v1/admin/billing/configuration/currencies` | Public reference data |
 
@@ -435,8 +442,10 @@ An unauthenticated `/mcp` request returns:
 WWW-Authenticate: Bearer resource_metadata="<api-base-url>/.well-known/oauth-protected-resource"
 ```
 
-That metadata document (served publicly) advertises the authorization servers a
-client should use:
+That metadata document (served publicly, also at
+`/.well-known/oauth-protected-resource/mcp`, where a client that builds the URL
+from the resource's path asks) advertises the authorization servers a client
+should use:
 
 ```json
 {

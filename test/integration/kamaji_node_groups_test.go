@@ -7,17 +7,31 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/mutex-solutions/proxcloud/internal/cloud"
 	"github.com/mutex-solutions/proxcloud/internal/cloud/kamaji"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/kamajik8s"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/syncjob"
+	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
+	"github.com/mutex-solutions/proxcloud/internal/platform/audit"
+	"github.com/mutex-solutions/proxcloud/internal/platform/billing"
 	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
+	"github.com/mutex-solutions/proxcloud/internal/platform/org"
 	"github.com/mutex-solutions/proxcloud/internal/platform/project"
 	"github.com/mutex-solutions/proxcloud/internal/platform/pveflavor"
+	"github.com/mutex-solutions/proxcloud/internal/platform/user"
 	"github.com/mutex-solutions/proxcloud/pkg/httpx"
+	"github.com/mutex-solutions/proxcloud/pkg/textcrypt"
 )
 
 // A node group edit on the real flavor catalog, whose Get returns a retired row and nil for a deleted one, and whose
@@ -284,5 +298,272 @@ func TestNodeGroupEditQuotaCountsFromTheWorkerRows(t *testing.T) {
 				t.Errorf("the edit to %d workers answered %v, want 409 Quota exceeded for %s", c.to, err, c.wantLimit)
 			}
 		})
+	}
+}
+
+// pruneKube is a management cluster with the Application of cluster pc-c-a (project p1) and the MachineDeployments of
+// its namespace. It does what the API server does and nothing of the sync controller: a MachineDeployment that left
+// the values stays until something deletes it. The label selector is not applied, so the caller's own comparison of
+// the labels is what the test sees. forbid: the service account has no delete on MachineDeployments (an older
+// ClusterRole).
+type pruneKube struct {
+	kamaji.K8sAPI
+	mu      sync.Mutex
+	app     map[string]any
+	mds     []map[string]any
+	deleted []string
+	forbid  bool
+}
+
+func (k *pruneKube) GetApplication(_ context.Context, _, name string) (map[string]any, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if name != "pc-c-a" {
+		return nil, nil
+	}
+	return k.app, nil
+}
+func (k *pruneKube) ListApplications(context.Context, string, string) ([]map[string]any, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return []map[string]any{k.app}, nil
+}
+func (k *pruneKube) ApplyApplication(_ context.Context, app map[string]any) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.app = app
+	return nil
+}
+func (k *pruneKube) GetTenantControlPlane(context.Context, string, string) (map[string]any, error) {
+	return nil, nil
+}
+func (k *pruneKube) ListTenantControlPlanes(context.Context, string, string) ([]map[string]any, error) {
+	return nil, nil
+}
+func (k *pruneKube) ListCRs(context.Context, string, string, string, string, string) ([]map[string]any, error) {
+	return nil, nil
+}
+func (k *pruneKube) ListMachineDeployments(_ context.Context, ns, _ string) ([]map[string]any, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if ns != "pc-p1" {
+		return nil, nil
+	}
+	return append([]map[string]any(nil), k.mds...), nil
+}
+func (k *pruneKube) DeleteCR(_ context.Context, _, _, plural, ns, name string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.forbid {
+		return &kamajik8s.APIError{Status: http.StatusForbidden, Message: `machinedeployments.cluster.x-k8s.io "` + name + `" is forbidden`}
+	}
+	k.deleted = append(k.deleted, plural+":"+ns+"/"+name)
+	k.mds = slices.DeleteFunc(k.mds, func(md map[string]any) bool { return md["metadata"].(map[string]any)["name"] == name })
+	return nil
+}
+func (k *pruneKube) gone() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return strings.Join(k.deleted, ",")
+}
+
+// set is the sync controller and Cluster API at work: md, made when it is not there, asks for replicas workers and
+// has ready of them ready (JSON numbers, as the API server answers them).
+func (k *pruneKube) set(md map[string]any, replicas, ready int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	md["spec"] = map[string]any{"replicas": float64(replicas)}
+	md["status"] = map[string]any{"replicas": float64(replicas), "readyReplicas": float64(ready)}
+	name := md["metadata"].(map[string]any)["name"]
+	k.mds = append(slices.DeleteFunc(k.mds, func(o map[string]any) bool { return o["metadata"].(map[string]any)["name"] == name }), md)
+}
+
+// A node group that leaves the cluster's values must lose its MachineDeployment, and the portal has to delete it:
+// Cluster API puts an owner reference (the Cluster) on every MachineDeployment, and the sync controller does not prune
+// an owned object that left the manifests. Until the cluster was deleted the removed group's workers stayed, and were
+// billed (#667). Through the route: SET_NODE_GROUPS and UPGRADE delete every MachineDeployment of the cluster that the
+// new values do not render (one per group and per image pin, <cluster>-<group>-<node>), nothing else, and answer as
+// before when the delete is refused.
+//
+// A group the values still hold keeps the object the values no longer render until its workers on the other nodes are
+// ready: an upgrade to a version whose image is on another node deleted the group's only MachineDeployment with the
+// answer, and the group had no worker until the new ones had joined. The object goes with no request of the tenant,
+// at the services sync or at a read of the cluster, once the replacements are ready.
+func TestNodeGroupEditDeletesTheMachineDeploymentsItNoLongerRenders(t *testing.T) {
+	ctx := context.Background()
+	db := freshPG(t)
+	flavors := pveflavor.New(db)
+	if err := flavors.Save(ctx, &pveflavor.Flavor{Slug: "f", VCPUs: 2, RAMMb: 2048, DiskGb: 20, Active: true}); err != nil {
+		t.Fatal(err)
+	}
+	md := func(name string, labels map[string]any) map[string]any {
+		return map[string]any{"metadata": map[string]any{"name": name, "namespace": "pc-p1", "labels": labels,
+			"annotations":     map[string]any{"argocd.argoproj.io/tracking-id": "pc-c-a:cluster.x-k8s.io/MachineDeployment:pc-p1/" + name},
+			"ownerReferences": []any{map[string]any{"apiVersion": "cluster.x-k8s.io/v1beta2", "kind": "Cluster", "name": "pc-c-a"}}}}
+	}
+	of := func(cluster, group string) map[string]any {
+		return map[string]any{"cluster.x-k8s.io/cluster-name": cluster, "proxcloud.io/node-group": group}
+	}
+	group := func(name, image string, count int) map[string]any {
+		return map[string]any{"name": name, "machineFlavor": "f", "machineImageId": image, "machineCount": count,
+			"machineRootVolume": map[string]any{"diskSize": 30}}
+	}
+	kube := &pruneKube{
+		// Chart 0.1.12 reads no machinePlacement, so the edit asks Proxmox nothing. The group "workers" still has the
+		// pin on pve2 that the provider's version matrix has dropped since; "batch" is the group the edit removes.
+		app: map[string]any{
+			"metadata": map[string]any{"name": "pc-c-a", "labels": map[string]any{
+				kamaji.LabelManagedBy: kamaji.ManagedByValue, kamaji.LabelService: "k8s", kamaji.LabelProject: "p1"}},
+			"spec": map[string]any{"source": map[string]any{"targetRevision": "0.1.12", "helm": map[string]any{"valuesObject": map[string]any{
+				"kubernetesVersion": "1.35.10",
+				"nodeGroups":        []any{group("workers", "pve1=9200,pve2=9201", 2), group("batch", "pve1=9200", 1)},
+			}}}},
+		},
+		mds: []map[string]any{
+			md("pc-c-b-batch-pve1", of("pc-c-b", "batch")),                                      // another cluster of the namespace
+			md("pc-c-a-byhand-pve1", map[string]any{"cluster.x-k8s.io/cluster-name": "pc-c-a"}), // no node-group label: not the chart's
+			md("pc-c-a-nolabels-pve1", map[string]any{}),
+		},
+	}
+	// One ready worker on each node of "workers", one of "batch".
+	kube.set(md("pc-c-a-workers-pve1", of("pc-c-a", "workers")), 1, 1)
+	kube.set(md("pc-c-a-workers-pve2", of("pc-c-a", "workers")), 1, 1)
+	kube.set(md("pc-c-a-batch-pve1", of("pc-c-a", "batch")), 1, 1)
+
+	orgRepo, billingRepo, users, cloudRepo := org.NewRepo(db), billing.NewRepo(db), user.NewRepo(db), cloud.NewRepo(db)
+	esSvc := externalservice.NewService(externalservice.NewRepo(db), textcrypt.New("test-key"))
+	ph := project.NewHandler(project.NewService(project.NewRepo(db), orgRepo, billingRepo, users, nil), project.NewPolicy(org.NewPolicy(orgRepo)),
+		org.NewService(orgRepo, billingRepo, nil), users, audit.NewService(audit.NewRepo(db), slog.Default()), billingRepo, cloudRepo, esSvc, nil, nil, "r1")
+	ph.SetPVEFlavors(flavors)
+	kamajiFor := func(es *externalservice.ExternalService) (*kamaji.Service, error) {
+		return kamaji.NewWithAPI(kube, es.KamajiConfig(), es.ID), nil
+	}
+	ph.SetKamaji(kamajiFor)
+	router := chi.NewRouter()
+	ph.Routes(router)
+
+	const owner = "owner-sub"
+	for coll, docs := range map[string][]pgdoc.M{
+		"users":                {{"sub": owner, "email": "o@example.org"}},
+		"organization":         {{"_id": "o1", "name": "o", "billingProfileId": "bp1"}},
+		"organization_members": {{"organizationId": "o1", "sub": owner, "roles": []string{"OWNER"}}},
+		"externalService": {
+			{"_id": "pve", "name": "pve", "type": externalservice.TypeCloud, "status": externalservice.StatusPublic,
+				"config": pgdoc.M{"provider": "proxmox", "regions": pgdoc.M{"r1": pgdoc.M{}}}},
+			// 1.36.6 has its image on pve2 only: the upgrade moves the group's pin off pve1. 1.37.2 moves it back.
+			{"_id": "k8s", "name": "k8s", "type": externalservice.TypeCloud, "status": externalservice.StatusPublic, "config": pgdoc.M{
+				"provider": "kamaji", "region": "r1", "cluster": pgdoc.M{"versions": pgdoc.M{"1.35.10": "pve1=9200", "1.36.6": "pve2=9300", "1.37.2": "pve1=9400"}}}},
+		},
+		"project": {{"_id": "p1", "name": "p", "status": project.StatusEnabled, "organizationId": "o1",
+			"memberships": []pgdoc.M{{"sub": owner, "role": project.RoleOwner}},
+			"services":    []any{pgdoc.M{"serviceId": "k8s", "provider": "kamaji", "region": "r1"}, pgdoc.M{"serviceId": "pve", "provider": "proxmox", "region": "r1"}}}},
+		"cloudResource": {{"_id": "row-a", "serviceId": "k8s", "projectId": "p1", "region": "r1", "type": cloud.TypeKubernetesCluster,
+			"externalId": "pc-c-a", "data": pgdoc.M{"name": "demo"}}},
+	} {
+		for _, d := range docs {
+			mustInsert(t, db, coll, d)
+		}
+	}
+	send := func(method, path, body string) (int, string) {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("x-service-id", "k8s")
+		req.Header.Set("x-region-id", "r1")
+		req = req.WithContext(httpx.WithRC(req.Context(), &httpx.RequestContext{Sub: owner}))
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w.Code, w.Body.String()
+	}
+	act := func(body string) (int, string) { return send(http.MethodPost, "/project/p1/cloud/row-a/action", body) }
+	// The later passes, neither a change of the cluster: the services sync, and a tenant's read of the cluster.
+	job := syncjob.New(project.NewRepo(db), esSvc, cloudRepo, nil).WithKamajiFactory(kamajiFor)
+	runSync := func(what string) {
+		t.Helper()
+		if err := job.SyncOne(ctx, "p1", "k8s"); err != nil {
+			t.Fatalf("%s: the services sync: %v", what, err)
+		}
+	}
+	read := func(what string) {
+		t.Helper()
+		if code, body := send(http.MethodGet, "/project/p1/cloud/row-a", ""); code != http.StatusOK {
+			t.Fatalf("%s: the read of the cluster: %d %s", what, code, body)
+		}
+	}
+	workers := func(count int) string {
+		return fmt.Sprintf(`{"action":"SET_NODE_GROUPS","data":{"nodeGroups":[{"name":"workers","flavorId":"f","count":%d,"rootVolumeGiB":30}]}}`, count)
+	}
+	const p = "machinedeployments:pc-p1/"
+	gone := func(what, deleted string) {
+		t.Helper()
+		if kube.gone() != deleted {
+			t.Fatalf("%s: the management cluster was asked to delete %q, want %q", what, kube.gone(), deleted)
+		}
+	}
+	want := func(what string, code int, body, result, deleted string) {
+		t.Helper()
+		if code != http.StatusOK || !strings.Contains(body, `"`+result+`"`) {
+			t.Fatalf("%s: %d %s, want 200 %s", what, code, body, result)
+		}
+		gone(what, deleted)
+	}
+
+	// An install whose ClusterRole is older than this delete: the edit that removes "batch" is answered as before,
+	// nothing is deleted.
+	kube.forbid = true
+	code, body := act(workers(2))
+	want("an edit whose delete is refused", code, body, "UPDATING", "")
+	// The ClusterRole is brought up to date. What a removed group left is the edits' to delete, not a later pass's.
+	kube.forbid = false
+	runSync("after a refused delete")
+	read("after a refused delete")
+	gone("a removed group's leftover and a later pass", "")
+
+	// The removed group goes at once, at the next edit. The kept group lost its pin on pve2 with the same edits, and
+	// its object there stays: pve1 has one ready worker of the two the group asks for. Neither later pass takes it.
+	// The second worker on pve1 is cloned and joins: then the sync deletes the object on pve2, with no request.
+	code, body = act(workers(2))
+	want("a group removed and a pin dropped", code, body, "UPDATING", p+"pc-c-a-batch-pve1")
+	runSync("the pin's replacement is not ready")
+	read("the pin's replacement is not ready")
+	gone("the pin's replacement is not ready", p+"pc-c-a-batch-pve1")
+
+	kube.set(md("pc-c-a-workers-pve1", of("pc-c-a", "workers")), 2, 1)
+	runSync("one of two ready")
+	gone("one of two ready", p+"pc-c-a-batch-pve1")
+	kube.set(md("pc-c-a-workers-pve1", of("pc-c-a", "workers")), 2, 2)
+	runSync("the pin's replacement is ready")
+	gone("the pin's replacement is ready", p+"pc-c-a-batch-pve1,"+p+"pc-c-a-workers-pve2")
+
+	// An upgrade to a version whose image is on pve2 only. The cluster's chart places nothing, so nothing checks room
+	// on pve2. The group's only MachineDeployment stays, with its two workers: the answer is the same.
+	code, body = act(`{"action":"UPGRADE","data":{"version":"1.36.6"}}`)
+	want("an upgrade that moves a group to another node", code, body, "UPGRADING", p+"pc-c-a-batch-pve1,"+p+"pc-c-a-workers-pve2")
+	// The sync controller makes the object on pve2; its workers are cloned, then join one after the other.
+	for _, ready := range []int{0, 1} {
+		kube.set(md("pc-c-a-workers-pve2", of("pc-c-a", "workers")), 2, ready)
+		runSync("the new node is not ready")
+		read("the new node is not ready")
+		gone(fmt.Sprintf("%d of 2 new workers ready", ready), p+"pc-c-a-batch-pve1,"+p+"pc-c-a-workers-pve2")
+	}
+	// Both are ready: a read of the cluster deletes the old object. The tenant sent no change.
+	kube.set(md("pc-c-a-workers-pve2", of("pc-c-a", "workers")), 2, 2)
+	read("the new node is ready")
+	gone("the new node is ready", p+"pc-c-a-batch-pve1,"+p+"pc-c-a-workers-pve2,"+p+"pc-c-a-workers-pve1")
+
+	// One request that removes a group's leftover and moves another group: an earlier removal left "batch" behind,
+	// and 1.37.2 has its image on pve1 only. The leftover goes with the answer, the moved group's object stays.
+	kube.set(md("pc-c-a-batch-pve1", of("pc-c-a", "batch")), 1, 1)
+	code, body = act(`{"action":"UPGRADE","data":{"version":"1.37.2"}}`)
+	const upTo = p + "pc-c-a-batch-pve1," + p + "pc-c-a-workers-pve2," + p + "pc-c-a-workers-pve1," + p + "pc-c-a-batch-pve1"
+	want("an upgrade that moves one group, with another group's leftover", code, body, "UPGRADING", upTo)
+
+	// A scale-down on the node the group is on changes no name: nothing to delete, and the old object still waits.
+	code, body = act(workers(1))
+	want("a scale-down", code, body, "UPDATING", upTo)
+	// One ready worker on pve1 is all the group asks for now: the sync deletes the object on pve2.
+	kube.set(md("pc-c-a-workers-pve1", of("pc-c-a", "workers")), 1, 1)
+	runSync("the smaller group is ready")
+	gone("the smaller group is ready", upTo+","+p+"pc-c-a-workers-pve2")
+	if left := len(kube.mds); left != 4 {
+		t.Errorf("%d MachineDeployments left, want the 3 that are not this cluster's node groups and the group's one", left)
 	}
 }

@@ -280,28 +280,41 @@ minor (`vX.Y.0-rc.N`, `vX.Y.0`, `vX.Y.1`, ...) is on it. The current one is
   then puts the fix branch on the fork.
 
   Never from `main`, and never with `main` merged in: one squash would carry `main`'s
-  commits into the release. The job `base-check` of the required check `test-gate`
-  refuses a pull request into a release branch whose head holds commits of `main` that
-  the branch lacks. It judges the base the pull request has when a run starts, and a
-  run starts when the pull request is opened, is reopened or gets a new commit. A
-  change of the base starts no run: the green checks of the runs against `main` stay
-  on the head, and nothing has judged it against the release branch.
+  commits into the release. Two checks refuse a pull request into a release branch
+  whose head holds commits of `main` that the branch lacks: the job `base-check` of the
+  required check `test-gate`, and the check `release-base-check` (`release-base.yml`).
+  Each judges the base the pull request has when its run starts.
+
+  `test-gate`, `docker-gate` and `security-gate` run when the pull request is opened,
+  is reopened or gets a new commit. A change of the base starts none of them: the green
+  results of the runs against `main` stay on the head. `release-base-check` runs then
+  too (a change of the base, of the title or of the body starts it), and it never runs
+  against `main`. So a head whose only pull request was the one against `main` has no
+  `release-base-check` until that run reports, and a red one when its branch was made
+  from `main`. The check holds the merge once the ruleset of the release branches
+  requires it (a repository setting); until then whoever merges reads it.
 
   So a fix already written on `main`'s base, with a pull request against `main`: move
   it with `git rebase --onto origin/release/v0.14 <its base> <its branch>`, change the
   base (`gh pr edit <number> --base release/v0.14`), then push the moved branch: that
-  push starts the checks against the release branch. When the head does not change
-  after the change of the base, close the pull request and reopen it about a minute
-  later (a reopen within seconds of the close started no run).
+  push starts every check against the release branch. When the head does not change
+  after the change of the base, `release-base-check` alone has run against the release
+  branch: close the pull request and reopen it about a minute later for the three
+  others (a reopen within seconds of the close started no run).
 - **Who merges.** A squash merge, after an independent review and with the checks green
-  against the release branch: a check that started before the pull request got this
-  base ran against the old one and does not count
-  (`gh pr checks <number> --json name,state,startedAt`). Nobody merges their own pull
-  request into a release branch: the reviewer or another maintainer does.
+  against the release branch, `release-base-check` among them: a check that started
+  before the pull request got this base ran against the old one and does not count
+  (`gh pr checks <number> --json name,state,startedAt`). A result of `release-base-check`
+  is kept on the head commit, whichever pull request gave it: once a second release
+  branch exists, read in the log of its run that it judged this pull request and this
+  base ([what the check does not close](docs/ci-release.md#the-base-of-a-pull-request-into-a-release-branch)).
+  Nobody merges their own pull request into a release branch: the reviewer or another
+  maintainer does.
 - **Issues stay open at the merge.** A merge into a branch that is not the default
   branch closes no issue, whatever the pull request says, and nobody closes one by hand
-  at the merge: an issue is closed by the release that ships its fix, with a comment
-  that names that release.
+  at the merge: an issue is closed by the stable release that ships its fix, with a
+  comment that names that release. A release candidate that holds the fix only comments
+  ([what a release does to issues](docs/ci-release.md#what-a-release-does-to-issues)).
 - **How the fix reaches `main`.** By the forward merge, not by a second pull request:
   the release chain (the procedure that also cuts the tags) merges the release branch
   into `main` as a real merge commit, never a squash, the same day a fix lands and
@@ -320,3 +333,8 @@ minor (`vX.Y.0-rc.N`, `vX.Y.0`, `vX.Y.1`, ...) is on it. The current one is
 Use the [issue templates](.github/ISSUE_TEMPLATE). For anything security-related,
 please follow [`SECURITY.md`](SECURITY.md): a minimal public contact request is
 allowed, but never put the full report, exploit steps or sensitive data in an issue.
+
+An issue is answered by the release that ships its fix: a pull request that says
+`Closes #n` gets it a comment that names the release, and the stable release closes it
+(`Refs #n` only comments; see
+[what a release does to issues](docs/ci-release.md#what-a-release-does-to-issues)).

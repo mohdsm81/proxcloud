@@ -56,6 +56,8 @@ KEPT_OFF = {
     ("clusterctl.yml", "publish"): "github.event_name == 'push'",
     # The output is "a push of a tag": test_ci_gates.py holds it to the letter.
     ("docker.yml", "release"): "needs.changes.outputs.release == 'true'",
+    # `release` runs for a push of a tag only (the line above), so on a pull request and in the queue it is skipped.
+    ("docker.yml", "release-issues"): "needs.release.result == 'success'",
     ("helm.yml", "publish"): "github.event_name == 'push'",
     ("helm.yml", "publish-k8s-chart"): "github.event_name == 'push'",
     ("helm.yml", "publish-db-chart"): "github.event_name == 'push'",
