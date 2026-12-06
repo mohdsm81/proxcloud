@@ -26,7 +26,8 @@ func (e *ConflictError) Error() string { return e.Msg }
 
 func conflictf(format string, a ...any) error { return &ConflictError{Msg: fmt.Sprintf(format, a...)} }
 
-// NotFoundError is an action that names something its server does not have (a snapshot); Msg is safe to show (404).
+// NotFoundError is an action that names something its server does not have (a snapshot, a backup); Msg is safe to
+// show (404).
 type NotFoundError struct{ Msg string }
 
 func (e *NotFoundError) Error() string { return e.Msg }
