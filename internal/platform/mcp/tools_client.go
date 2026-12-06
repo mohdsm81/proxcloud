@@ -380,15 +380,16 @@ var clientFunctionTools = []toolDef{
 	},
 	{
 		name:   "create_function",
-		desc:   "Deploy a container image as a serverless function. It gets a stable internal HTTPS URL (https://<name>-<6 hex>.<the location's sandbox domain>), starts on the first request, scales out to maxInstances on load and to zero when idle, and is billed per minute only while instances run. The container must listen for HTTP on the port (also given to it as PORT). It returns at once with status DEPLOYING; poll get_function every few seconds until READY, or FAILED with lastError: a deployment whose instance does not become ready fails after about two minutes, and until then reason says what it is waiting for. The internal URL has no caller authentication and no rate limit: whoever reaches the platform network's proxy address and knows the host name can call the function, each call keeps it running, and its owner pays for that. exposure \"public\" also serves it on the location's public address, where the operator offers that to the project. A GPU, a build from a repository and a hostname of its own are not offered: a request that names one is refused.",
+		desc:   "Deploy a container image as a serverless function. It gets a stable internal HTTPS URL (https://<name>-<6 hex>.<the location's sandbox domain>), starts on the first request, scales out to maxInstances on load and to zero when idle, and is billed per minute only while instances run. The container must listen for HTTP on the port (also given to it as PORT). It returns at once with status DEPLOYING; poll get_function every few seconds until READY, or FAILED with lastError: a deployment whose instance does not become ready fails after about two minutes, and until then reason says what it is waiting for. The internal URL has no caller authentication and no rate limit: whoever reaches the platform network's proxy address and knows the host name can call the function, each call keeps it running, and its owner pays for that. exposure \"public\" also serves it on the location's public address, where the operator offers that to the project. A GPU, a build from a repository and a hostname of its own are not offered: a request that names one is refused, as is any argument this tool does not declare. A number is left out for its default: 0 is refused.",
 		method: "POST",
 		path:   "/api/v1/project/{id}/functions",
+		strict: true,
 		params: []param{
 			projectID,
 			{name: "name", typ: "string", desc: "1-40 lowercase letters, digits or '-', starting with a letter and ending with a letter or digit; unique in the project. It is the first part of the URL.", required: true, in: "body"},
 			{name: "image", typ: "string", desc: "Container image reference, from any registry with a DNS name the platform's machines reach (no IP address, no localhost). Name it by digest (repo@sha256:…) to always run the same bits: an instance of a tag that is started later pulls whatever the tag points at then.", required: true, in: "body"},
 			registryAuthParam,
-			{name: "port", typ: "integer", desc: "Port the container listens on for HTTP (default 8080).", in: "body"},
+			{name: "port", typ: "integer", desc: "Port the container listens on for HTTP, 1-65535 (default 8080).", in: "body"},
 			{name: "cpuMillis", typ: "integer", desc: "CPU of one instance in millicores: 250, 500, 1000 or 2000, up to the location's limit (default 250).", in: "body"},
 			{name: "memoryMi", typ: "integer", desc: "Memory of one instance in MiB, from 256 up to the location's limit (default 256).", in: "body"},
 			{name: "env", typ: "object", desc: "Environment variables {string: string}. Readable by every member of the project who may manage it; put credentials in secrets.", in: "body"},
@@ -407,6 +408,7 @@ var clientFunctionTools = []toolDef{
 		desc:   "Change a function. Pass only what changes. A new image, port, size, env, command or args, a secret set or removed, or registry credentials set, replaced or removed, is rolled out as a new deployment (status DEPLOYING; a failed rollout, for instance one that cannot pull the image with new credentials, goes back to the previous deployment with its secrets and registry credentials, and sets lastError); minInstances, idleSeconds, maxInstances, concurrency, exposure, auth and publicRateLimit apply without one (a change of exposure rolls the running instances once, one at a time). env, command and args replace the stored value as a whole; secrets are merged. While the status is DEPLOYING the function still shows the image and configuration that serve: the ones being rolled out are the newest entry of list_function_deployments. Answers 409 while a deployment is in progress, and 400 (the request body is empty) when it is called with nothing to change.",
 		method: "PATCH",
 		path:   "/api/v1/project/{id}/functions/{fn}",
+		strict: true,
 		params: []param{
 			projectID, functionID,
 			{name: "image", typ: "string", desc: "Container image reference. An image in another registry than the stored registry credentials are for is refused: send registryAuth for that registry, or removeRegistryAuth, with it.", in: "body"},
@@ -444,6 +446,7 @@ var clientFunctionTools = []toolDef{
 		desc:   "Roll a function back to an earlier deployment (state SUPERSEDED, from list_function_deployments). Its image, config and env are rolled out again as a new deployment; one that ran a tag is deployed by the digest it ran then, whatever the tag points at since. Secrets and private registry credentials are not versioned: the rollback runs with the function's current ones. When that deployment's image is in another registry than the current credentials are for, the rollback is refused unless registryAuth or removeRegistryAuth is sent with it. The answer is the function as get_function shows it: while the status is DEPLOYING its image and configuration are still the ones that serve, and the deployment being rolled out is the newest entry of list_function_deployments.",
 		method: "POST",
 		path:   "/api/v1/project/{id}/functions/{fn}/rollback",
+		strict: true,
 		params: []param{
 			projectID, functionID,
 			{name: "deploymentId", typ: "string", desc: "Id of the deployment to roll back to.", required: true, in: "body"},

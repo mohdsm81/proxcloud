@@ -17,7 +17,8 @@ package project
 // A function runs an image the customer names. A public endpoint (exposure, auth, publicRateLimit) is taken where the
 // location offers one to the project (cloud_function_public.go). Nothing else is offered: a request that names a GPU,
 // a source to build from or a hostname of its own is refused (400), never taken with the field ignored; so is a public
-// endpoint where none is offered.
+// endpoint where none is offered. So is a key the route does not know, and a number written as 0 where 0 would be read
+// as "left out".
 //
 // Records: `functions` (one per function: config, host, scale, activity), `function_deployments` (one per rollout,
 // immutable but for its state and the digest it ran) and `function_hosts` (the first label of every host ever issued
@@ -50,6 +51,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -745,7 +747,7 @@ func badFunctionBody(body []byte, err error) error {
 			}
 			// The key as the caller wrote it on Go 1.27, in any case. Past it the path is an env or secret name.
 			if i := slices.IndexFunc(bodyKeys, func(key string) bool { return strings.EqualFold(key, seg) }); i >= 0 {
-				return httpx.BadRequest(bodyKeys[i] + ": invalid value")
+				return keyError(bodyKeys[i], "invalid value")
 			}
 			break
 		}
@@ -779,23 +781,25 @@ func embeddedNames(typ reflect.Type) (names []string) {
 // newFunctionHost mints a function's host (function.NewHost; tests draw from a source of their own).
 var newFunctionHost = function.NewHost
 
-// bodyKeys are the keys the function bodies are decoded from: those of function.Spec (registryAuth among them),
-// secrets, and a rollback's deploymentId. pathEmbeds are the names of embedded structs that Go 1.26's decoder puts at
-// the start of a type error's path, before the key.
+// functionKeys are the keys a create and an update take: those of function.Spec (registryAuth among them) and
+// secrets. rollbackKeys are a rollback's, bodyKeys those of either, each once. pathEmbeds are the names of embedded
+// structs that Go 1.26's decoder puts at the start of a type error's path, before the key.
 //
 // ponytail: read off a stand-in struct{ function.Spec }, the handlers' request structs being anonymous: a struct one
 // of them embeds later is not followed and gets the fixed words on Go 1.26.
 var (
-	bodyKeys   = append(jsonKeys(reflect.TypeFor[function.Spec]()), "secrets", "deploymentId")
-	pathEmbeds = embeddedNames(reflect.TypeFor[struct{ function.Spec }]())
+	functionKeys = append(jsonKeys(reflect.TypeFor[function.Spec]()), "secrets")
+	rollbackKeys = []string{"deploymentId", "registryAuth"}
+	bodyKeys     = slices.Compact(slices.Sorted(slices.Values(slices.Concat(functionKeys, rollbackKeys))))
+	pathEmbeds   = embeddedNames(reflect.TypeFor[struct{ function.Spec }]())
 )
 
 // maxFunctionBody caps a function request: env and secrets (128 KiB each at most), a registry password, the rest.
 const maxFunctionBody = 1 << 20
 
 // laterPhaseKeys are the keys of a create or update that name what is not offered here and that function.Spec does
-// not read (it refuses gpu and source itself). The decoder is not strict, so without this they would be taken and
-// ignored.
+// not read (it refuses gpu and source itself): refused with the reason, where any other key the route does not take is
+// refused as unknown (checkKeys).
 var laterPhaseKeys = map[string]string{
 	"domains": "custom hostnames are not offered here",
 }
@@ -805,6 +809,49 @@ func notOffered(given map[string]json.RawMessage) error {
 	for _, key := range slices.Sorted(maps.Keys(laterPhaseKeys)) {
 		if raw := given[key]; len(raw) > 0 && string(raw) != "null" {
 			return httpx.BadRequest(key + ": " + laterPhaseKeys[key])
+		}
+	}
+	return nil
+}
+
+// keyNameRe is a key that an answer may repeat: a short identifier, as every key of these routes is.
+var keyNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,39}$`)
+
+// keyError is a 400 about one key of the body. It names the key only when the key is a short identifier: a key is the
+// caller's text, and nothing else of a body is ever repeated (errBadFunctionBody).
+func keyError(key, what string) error {
+	if !keyNameRe.MatchString(key) {
+		return httpx.BadRequest(what)
+	}
+	return httpx.BadRequest(key + ": " + what)
+}
+
+// checkKeys refuses a body (one that decoded) with a top-level key the route does not take, or one written twice.
+// The decoder is not strict, and it matches a key whatever its case while the handlers look keys up as written:
+// without this a hostname or a repository would be taken and ignored, and a "Port" taken past the checks made on
+// "port". Of a key written twice the struct keeps a trace of both values and given holds the last: "port":0 followed
+// by "port":null would pass for a port that was left out.
+//
+// ponytail: top-level keys only, and secretNames and secretsVersion are taken and dropped (the platform sets them,
+// and they are fields of the spec). A key inside registryAuth that the route does not read is still ignored; decode
+// that object strictly when one is worth refusing.
+func checkKeys(body []byte, given map[string]json.RawMessage, known []string) error {
+	dec, seen := json.NewDecoder(bytes.NewReader(body)), map[string]bool{}
+	_, _ = dec.Token() // the opening brace
+	for dec.More() {
+		t, _ := dec.Token()
+		key, _ := t.(string)
+		if seen[key] {
+			return keyError(key, "field written twice")
+		}
+		seen[key] = true
+		if err := dec.Decode(new(json.RawMessage)); err != nil {
+			return errBadFunctionBody
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(given)) {
+		if _, later := laterPhaseKeys[key]; !later && !slices.Contains(known, key) {
+			return keyError(key, "unknown field")
 		}
 	}
 	return nil
@@ -898,7 +945,7 @@ func (h *Handler) functionCreate(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, badFunctionBody(body, err))
 		return
 	}
-	if err := notOffered(given); err != nil {
+	if err := cmp.Or(notOffered(given), checkKeys(body, given, functionKeys)); err != nil {
 		h.fail(w, err)
 		return
 	}
@@ -910,6 +957,7 @@ func (h *Handler) functionCreate(w http.ResponseWriter, r *http.Request) {
 	fn := &functionDoc{ID: function.NewID(), ProjectID: c.proj.ID, ServiceID: c.es.ID, Region: region, CreatedAt: &now, UpdatedAt: &now}
 	spec := req.Spec
 	spec.ProjectID = c.proj.ID
+	spec.RefuseZeros(given)
 	secrets, _ := mergeSecrets(nil, req.Secrets)
 	describeSecrets(&spec.Snapshot, secrets) // never what the body says
 	spec.RegistryAuth = nil                  // nor of the credentials
@@ -1051,7 +1099,7 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, badFunctionBody(body, err))
 		return
 	}
-	if err := notOffered(given); err != nil {
+	if err := cmp.Or(notOffered(given), checkKeys(body, given, functionKeys)); err != nil {
 		h.fail(w, err)
 		return
 	}
@@ -1080,6 +1128,7 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, badFunctionBody(body, err))
 		return
 	}
+	spec.RefuseZeros(given)
 	spec.SecretNames, spec.SecretsVersion = fn.SecretNames, fn.SecretsVersion // never what the body says
 	spec.RegistryAuth = fn.RegistryAuth
 	if spec.Name != fn.Name {
@@ -1370,6 +1419,10 @@ func (h *Handler) functionRollback(w http.ResponseWriter, r *http.Request) {
 	// Not ignored: a registryAuth that cannot be read must not pass for null.
 	if err := errors.Join(json.Unmarshal(body, &given), json.Unmarshal(body, &req)); err != nil {
 		h.fail(w, badFunctionBody(body, err))
+		return
+	}
+	if err := checkKeys(body, given, rollbackKeys); err != nil {
+		h.fail(w, err)
 		return
 	}
 	var dep functionDeployment

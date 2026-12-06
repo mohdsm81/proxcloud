@@ -2013,6 +2013,24 @@ func TestFunctionRefusesWhatIsNotOffered(t *testing.T) {
 			}
 		}
 	}
+	// Nor is a key the routes do not know taken and ignored, in any case, nor a number written as 0 taken as its
+	// default.
+	for _, c := range [][4]string{
+		{"POST", base, `{"name":"later","image":"nginx:1","hostname":"shop.example.com"}`, "hostname: unknown field"},
+		{"POST", base, `{"name":"later","image":"nginx:1","repository":"acme/api"}`, "repository: unknown field"},
+		{"POST", base, `{"name":"later","image":"nginx:1","port":0}`, "port must be between 1 and 65535"},
+		{"POST", base, `{"name":"later","image":"nginx:1","maxInstances":0}`, "maxInstances must be between 1 and"},
+		{"PATCH", base + "/" + id, `{"idleSeconds":120,"publicEndpoint":true}`, "publicEndpoint: unknown field"},
+		{"PATCH", base + "/" + id, `{"idleSeconds":120,"Port":9000}`, "Port: unknown field"},
+		{"PATCH", base + "/" + id, `{"idleSeconds":120,"concurrency":0}`, "concurrency must be between 1 and 1000"},
+		{"POST", base + "/" + id + "/rollback", `{"deploymentId":"` + e.fn(id).CurrentDeploymentID + `","image":"nginx:2"}`, "image: unknown field"},
+		{"PATCH", base + "/" + id, `{"port":0,"port":null}`, "port: field written twice"},
+		{"PATCH", base + "/" + id, `{"idleSeconds":120,"` + strings.Repeat("x", 41) + `":1}`, `"message":"unknown field"`},
+	} {
+		if code, body := e.raw("owner-p", c[0], c[1], c[2]); code != 400 || !strings.Contains(body, c[3]) {
+			t.Errorf("%s %s: %d %s, want 400 %s", c[0], c[2], code, body, c[3])
+		}
+	}
 	// An update with nothing in it, which is what a tool call with no field to change sends, is told so. A value of
 	// the wrong type: the route's key that holds it is named, and nothing of the body. An update decodes the spec
 	// without the wrapper a create has, and a rollback has its own two keys.

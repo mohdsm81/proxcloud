@@ -40,7 +40,12 @@ refuse them while the portal's certificate at `portalURL` does not verify with t
 - **Not offered**, and refused by name with `400` rather than taken and ignored: a GPU (`gpu`), a build from a
   repository (`source`), a hostname of its own (`domains`). Their routes do not exist. A public endpoint
   (`exposure: public`, `publicRateLimit`) is refused the same way where the operator does not offer one to the
-  project ([Public endpoints](#public-endpoints)).
+  project ([Public endpoints](#public-endpoints)). Any other top-level key a create, an update or a rollback does
+  not take is refused too (`400` "`<key>`: unknown field"; a key that is no short identifier is not repeated). Keys
+  are matched in their exact letter case: `hostname` and `repository` are refused, and so are `Port` and `Image`. A
+  key written twice is refused as well ("`<key>`: field written twice"). Two keys are still taken and dropped,
+  `secretNames` and `secretsVersion` (the platform sets them), and a key inside `registryAuth` that the route does
+  not read is still ignored.
 
 ## Who can call a function, and what it gets
 
@@ -103,6 +108,9 @@ function shows the instances that still run, and are billed, until the reaper's 
 **Defaults of a create:** port 8080, 250m CPU, 256 MiB, `maxInstances` 1, `minInstances` 0, the provider's idle
 time (300 s), `concurrency` 50. `maxInstances` is 1 unless the customer raises it, on purpose: whoever reaches a
 function's address keeps it awake, and with more instances allowed drives it to that many, and the project pays.
+A default is taken for a number that is left out or `null`, on a create; an update keeps what is stored. A `0`
+that is written is neither: `port`, `cpuMillis`, `memoryMi`, `idleSeconds`, `maxInstances` and `concurrency`
+answer `400` with their range (`minInstances` takes `0`).
 
 **A rollback runs the bits that ran.** A deployment records the digest its instances ran when it became active
 (`imageDigest`). A rollback to a deployment that named a tag deploys `<repository>@<that digest>`, whatever the
@@ -485,6 +493,10 @@ hostname. `create_function` and `update_function` take `exposure`, `auth` and `p
 caller token, so none can return one. A secret value and a registry password given to a tool land in the agent's
 conversation. The tool dispatch writes no log line of a call; the request it makes is logged like any API
 request (method and path), never its body.
+
+The three tools with a body (`create_function`, `update_function`, `rollback_function`) refuse an argument they
+do not declare, by name and before any request is made: `create_function` with a `gpu` or a `hostname` argument
+is an error, not a plain function. Every other tool drops such an argument, as the tool dispatch always did.
 
 A rollout is followed with `get_function` every few seconds. `update_function` called with nothing to change
 sends no body and is answered `400` "the request body is empty: send a JSON object": the tool dispatch sends a
