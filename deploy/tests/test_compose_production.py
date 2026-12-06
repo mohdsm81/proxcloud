@@ -828,7 +828,9 @@ class ScriptDryRunTests(unittest.TestCase):
         install = Install(self)
         result = install.install(*BASE, "--tls", "internal", "--version", "dev-f6a9a11", "--managed-services")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warning: dev-f6a9a11 is a pre-release build of main", result.stderr)
+        # The script cannot tell main from a release branch by the tag: the warning names neither.
+        self.assertIn("warning: dev-f6a9a11 is a development build, not a release", result.stderr)
+        self.assertNotIn("of main", result.stderr)
         self.assertIn("not for production", result.stderr)
         values = read_env(install.dir)
         self.assertEqual((values["PROXCLOUD_VERSION"], values["PLATFORM_ENABLED"]), ("dev-f6a9a11", "true"))
@@ -842,7 +844,7 @@ class ScriptDryRunTests(unittest.TestCase):
         self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
         self.assertIn("not for production", upgrade.stderr)
         # A release prints no such line.
-        self.assertNotIn("pre-release", Install(self).install(*BASE, "--tls", "internal", *PLATFORM).stderr)
+        self.assertNotIn("development build", Install(self).install(*BASE, "--tls", "internal", *PLATFORM).stderr)
         # Nothing else passes as a version: no other tag, and nothing the shell or Compose would read as more.
         for bad in ("dev-", "dev-f6a9a1", "dev-F6A9A11", "dev-main", "dev-f6a9a11-x", "dev-f6a9a11 x", "latest",
                     "dev-f6a9a11@sha256:" + "0" * 64, "xdev-f6a9a11"):
@@ -860,7 +862,7 @@ class ScriptDryRunTests(unittest.TestCase):
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn("invalid version", refused.stderr)
         # Back to a release: the managed-services floor still holds (the dev .env has them on), a release
-        # that has the platform API is accepted without the pre-release warning.
+        # that has the platform API is accepted without the development build warning.
         refused = install.run("upgrade", "v0.7.0", "--dry-run")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("managed services need ProxCloud v0.8.0", refused.stderr)
@@ -869,7 +871,7 @@ class ScriptDryRunTests(unittest.TestCase):
             with self.subTest(version=release):
                 upgrade = install.run("upgrade", release, "--dry-run")
                 self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
-                self.assertNotIn("pre-release", upgrade.stderr)
+                self.assertNotIn("development build", upgrade.stderr)
         # The scheduler stays refused: a dev build cannot be placed after v0.6.0, whose API serves the
         # unauthenticated job triggers with the scheduler on.
         refused = Install(self).install(*BASE, "--tls", "internal", "--version", "dev-f6a9a11", "--scheduler")
