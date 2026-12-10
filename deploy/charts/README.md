@@ -125,6 +125,26 @@ Five charts live here:
   replicas of 0.1.0 it stops do not drain yet; from 0.2.1 (a platform of 0.13.0-rc.1) it changes the proxy's image
   alone (`TestSandboxChartMoveFromTheCandidateChangesOnlyTheProxyImage`), and the replicas it stops drain.
 
+  0.2.3 lets image adoption read the prepull pods in mode shared: a Role `proxcloud-sandbox-prepull` in the release
+  namespace (`list` on `pods`, nothing else) and its RoleBinding to the portal's identity `proxcloud-sandbox`
+  ([managed-sandbox.md §6.3](../../docs/managed-sandbox.md#63-built-in-images-and-adoption)). Under 0.2.2 and older
+  that identity holds no pod read outside the `sb-*` and `fn-*` namespaces in mode shared, so the cluster refused the
+  job `sandboxTemplateAdopt` and no template followed a new image. Two documents more in mode shared and no document
+  changed, so the move from 0.2.2 restarts nothing; the render of mode separate, whose cluster-wide rules hold the pod
+  read, is that of 0.2.2 (`TestSandboxChartPrepullRead`, `TestAdoptionOnASharedCluster`). Published
+  (`proxcloud-sandbox-v0.2.3`, tagged on `release/v0.14`); the platform BOM of `main` still pins 0.2.2.
+
+  0.2.4 changes the runtime image and nothing else: the build of `main` `e039f984`, by digest
+  (`dev-e039f98@sha256:dc04231a…`), the first chart pin whose `sandbox-init` kills a command at its exec timeout (#674;
+  [managed-sandbox.md §3.1](../../docs/managed-sandbox.md#31-the-native-api)). 0.2.3 and older pin the build of
+  `d26edd2e`, which lacks that mode, so on their nodes a timed-out command goes on running. The render of every mode is
+  that of 0.2.3 but for the image line of node-setup's init container `sandbox-runtime`: the move from 0.2.3 rolls the
+  DaemonSet `node-setup` one node at a time (`maxUnavailable: 1`): each node's setup and guard run again with the
+  same script and the same containerd config, so containerd is not restarted (not run on a cluster). Sandboxes that already ran a command keep the answer of the old runtime until
+  they end, and back to 0.2.3 each sandbox that had the mode answers its next command `503` once
+  ([managed-sandbox.md §3.1](../../docs/managed-sandbox.md#31-the-native-api)). Not published yet, and no platform BOM
+  pins it: the tag `proxcloud-sandbox-v0.2.4` comes first, then a pin with its digest and `upgradeFrom`.
+
   0.1.18 of `proxmox-kamaji-cluster` reads three optional keys of a node group: `pool` (its Proxmox pool instead of
   `proxmox.pool`), `addresses` (its own ranges: an `InClusterIPPool` `<release>-<group>` with the network's prefix and
   gateway, and `net0` on it with `defaultIPv4: false`) and `dnsServers` (on `net0`), each part of the group's machine
@@ -174,8 +194,8 @@ pullable; see [release readiness](../../docs/release-readiness.md).
 For `database-cluster`, `proxmox-kamaji-cluster` and `proxcloud-platform`, bump `version:` in `Chart.yaml`
 in the PR that changes the chart, merge, then have a maintainer deliberately cut
 the matching tag. The current source versions are database `0.5.2`, Kubernetes `0.1.21`, platform
-`0.1.4` and sandbox `0.2.2`. Kubernetes `0.1.21` is not published yet; the other three, and Kubernetes `0.1.20`,
-are published and pinned by the platform BOM (sandbox: see above;
+`0.1.4` and sandbox `0.2.4`. Kubernetes `0.1.21` and sandbox `0.2.4` are not published yet; database, platform,
+Kubernetes `0.1.20` and sandbox `0.2.2` are published and pinned by the platform BOM (sandbox: see above;
 database `0.5.2`: no disruption budget for a PostgreSQL of one instance;
 Kubernetes `0.1.20` for new tenant clusters and `pc-sandbox`: where Cilium's operator and MetalLB's controller may
 run, on top of the load balancer controller's watch of `0.1.19`, and `0.1.19` for the platform cluster, on top of

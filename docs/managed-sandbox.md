@@ -800,6 +800,15 @@ runtime again and runs as on an older runtime. A command that itself writes that
 once. A runtime from before 2026-11-08 has no such answer (it starts a second init for any mode it does not know):
 do not put one back under sandboxes that run.
 
+Where a node's runtime comes from: on a site the installer set up, `sandbox.runtime_image` of stage 55 (its default
+follows the release, so `make upgrade` to a release with the mode rolls it); on a managed platform, `images.runtime`
+of the sandbox chart, which node-setup copies to every sandbox node. Sandbox chart 0.2.3 and older pin the build of
+`d26edd2e` (2026-11-22), which lacks the mode and has the "unknown arguments" answer; 0.2.4 pins the build of
+`e039f984`, which has it. A platform gets the mode on its nodes from the apply of a BOM that pins 0.2.4: node-setup
+rolls one node at a time, and the kill starts with the sandboxes that run their first command after their node has
+the new runtime. Back to 0.2.3 is the rollback above (a 503 once per sandbox that had the mode), never to a runtime
+from before 2026-11-08.
+
 ### 3.2 Billing
 
 `sandbox` is billed per minute from the moment the sandbox was Ready (`runningSince`, never the create: an image pull
@@ -1371,6 +1380,30 @@ bumps the prepull (or the portal's sandbox mirror does it, [template-updates.md 
 digest-pinned in the same repository to the digest the prepull pods run, once every prepull pod on a Ready node has
 pulled it, and records an audit event. The write lands only while the template still holds the image it read
 (`SetTemplateImage`), so an operator's edit in between wins. Rollback: revert the pin and upgrade again.
+
+**What the job needs on the cluster.** Two reads with the sandbox provider's kubeconfig, and no write: a list of the
+pods in `sandbox-system` (the prepull pods, by their `app` label: which digest each node has pulled) and a list of
+Nodes (a pod on a node that is not Ready does not count). Where the identity holds them:
+
+| The cluster | The identity | The pod list in `sandbox-system` |
+|---|---|---|
+| A site the installer set up | `proxcloud-system/proxcloud` (`deploy/sandbox-cluster/rbac.yaml`) | Part of its cluster-wide rules |
+| A platform, placement `separate` | `sandbox-system/proxcloud-sandbox` (sandbox chart, mode separate) | Part of its cluster-wide rules |
+| A platform, placement `shared` | `sandbox-system/proxcloud-sandbox` (sandbox chart, mode shared) | Role `proxcloud-sandbox-prepull` in `sandbox-system`, from chart 0.2.3 |
+
+With `shared` the identity reads pods only in the `sb-*` and `fn-*` namespaces it bound itself, so the chart gives it
+the one call in its own namespace: `list` on `pods`, in a Role of `sandbox-system`, and nothing else there (no `get`,
+no `watch`, no log, no exec, no write, no Secret). Kubernetes RBAC narrows a list neither by label nor by name, so the
+list is of every pod of that namespace (the prepull, node-setup, telemetry, sandbox-proxy); none of their specs holds
+a secret. The DaemonSet's status was weighed in place of the pods: it could be read by name, but it does not say which
+digest a node holds or which node a pod is on, so one node that is not Ready would stop every adoption, and the job
+would change on the sites where it works.
+
+Under sandbox chart 0.2.2 and older a platform with placement `shared` has no such Role: the cluster refuses the list
+(`403`), the job logs `sandbox image adoption: read prepull pods` at every run and no template moves, whatever
+`imageAdoption` says. That is every `shared` platform up to v0.14.2. The chart reaches a platform with the BOM that
+pins it; from the apply that installs 0.2.3 a provider with `imageAdoption` `on` moves its templates at the job's next
+run, within five minutes, with nothing for the operator to do.
 
 ### 6.4 Network
 
