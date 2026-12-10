@@ -37,6 +37,8 @@ type K8sAPI interface {
 	PodLogs(ctx context.Context, ns, pod, container string, tailLines int) (string, error)
 	ApplyCore(ctx context.Context, plural string, obj map[string]any) error
 	MergePatchCore(ctx context.Context, plural, ns, name string, patch map[string]any) error
+	// GetClusterScoped reads one cluster-scoped object: the site-wide allow alone (SiteWideEgressPresent).
+	GetClusterScoped(ctx context.Context, group, version, plural, name string) (map[string]any, error)
 }
 
 // Errors the HTTP layer maps to 4xx.
@@ -47,6 +49,9 @@ var (
 	// ErrEgressForbidden: the cluster refused the function's egress policy with 403. Where the function role holds no
 	// verb on policies (chart 0.2.x on a shared cluster) the function goes on without one (Function.Egress false).
 	ErrEgressForbidden = errors.New("function: the cluster does not let the portal write an egress policy")
+	// ErrEgressWritten wraps the error of an Apply that wrote the function's egress policy and failed after it: the
+	// policy of snap's rules is on the cluster, though the apply is not.
+	ErrEgressWritten = errors.New("function: egress policy written")
 )
 
 // Service drives the functions of one sandbox provider (one cluster).
@@ -160,17 +165,24 @@ func (s *Service) DeleteNamespace(ctx context.Context, projectID string) error {
 //
 // With f.Egress the function's egress policy is written first, the same way (owned by the Deployment, again after a
 // new one): a policy write that fails ends the apply before any Secret or Deployment is written, and a 403 is
-// ErrEgressForbidden.
+// ErrEgressForbidden. A step that fails after the policy was written is ErrEgressWritten.
 //
 // ponytail: one Secret of each kind per function, changed in place: an instance of the serving
 // snapshot that restarts while a rollout is in progress reads the new values. A Secret per
 // version when that window matters.
-func (s *Service) Apply(ctx context.Context, f Function, snap Snapshot, secrets map[string]string, registryPassword string) error {
+func (s *Service) Apply(ctx context.Context, f Function, snap Snapshot, secrets map[string]string, registryPassword string) (err error) {
+	wrote := false
+	defer func() {
+		if err != nil && wrote {
+			err = fmt.Errorf("%w: %w", ErrEgressWritten, err)
+		}
+	}()
 	apply := func(uid string) error {
 		if f.Egress {
-			if err := s.applyEgress(ctx, f, uid); err != nil {
+			if err := s.applyEgress(ctx, f, uid, snap.Network); err != nil {
 				return err
 			}
+			wrote = true
 		}
 		if snap.SecretsVersion != "" {
 			if err := s.api.ApplyCore(ctx, "secrets", BuildSecret(s.serviceID, f, uid, secrets)); err != nil {
@@ -184,7 +196,6 @@ func (s *Service) Apply(ctx context.Context, f Function, snap Snapshot, secrets 
 	}
 	owned, uid := f.Egress || snap.SecretsVersion != "" || snap.RegistryAuth != nil, ""
 	if owned {
-		var err error
 		if uid, err = s.deploymentUID(ctx, f); err == nil {
 			err = apply(uid)
 		}
@@ -216,23 +227,50 @@ func (s *Service) Apply(ctx context.Context, f Function, snap Snapshot, secrets 
 	return nil
 }
 
-// applyEgress writes the function's egress policy, owned by the Deployment with uid ("" = none yet).
-func (s *Service) applyEgress(ctx context.Context, f Function, uid string) error {
-	err := s.api.ApplyCR(ctx, sandbox.CNPGroup, sandbox.CNPVersion, sandbox.CNPPlural, BuildEgressPolicy(f, uid))
+// applyEgress writes the function's egress policy with the rules n, owned by the Deployment with uid ("" = none yet).
+func (s *Service) applyEgress(ctx context.Context, f Function, uid string, n *sandbox.Network) error {
+	pol, err := BuildEgressPolicy(f, uid, n)
+	if err != nil {
+		return err
+	}
+	err = s.api.ApplyCR(ctx, sandbox.CNPGroup, sandbox.CNPVersion, sandbox.CNPPlural, pol)
 	if forbidden(err) {
 		return fmt.Errorf("%w: %w", ErrEgressForbidden, err)
 	}
 	return err
 }
 
-// ApplyEgress writes the egress policy of a function that has its Deployment already, owned by it: one made before
-// the cluster let the portal write policies. ErrNotFound without the Deployment.
-func (s *Service) ApplyEgress(ctx context.Context, f Function) error {
+// ApplyEgress writes the egress policy of a function that has its Deployment already, with the rules n of the
+// snapshot that serves, owned by the Deployment: one made before the cluster let the portal write policies.
+// ErrNotFound without the Deployment.
+func (s *Service) ApplyEgress(ctx context.Context, f Function, n *sandbox.Network) error {
 	dep, err := s.get(ctx, f.ProjectID, f.ID)
 	if err != nil {
 		return err
 	}
-	return s.applyEgress(ctx, f, digStr(dep, "metadata", "uid"))
+	return s.applyEgress(ctx, f, digStr(dep, "metadata", "uid"), n)
+}
+
+// SiteWideEgress is the chart's CiliumClusterwideNetworkPolicy that opens the internet to every function namespace.
+// While it selects a function's pods, a function's own allow list holds nothing (Cilium allows add up); its denies
+// hold over it, as the guardrail's do.
+const SiteWideEgress = "function-tenant-egress-internet"
+
+// SiteWideEgressPresent reads the site-wide allow by name: false only on a 404 (kamajik8s get gives nil, nil for
+// that alone), which the API server answers only to an identity that may read it (the portal's identity gets that
+// one right with sandbox chart 0.3.0); true only when the answer is that policy. A 403, any other error, a timeout of
+// ctx or an answer that is neither is the error: none of them says the allow is gone.
+func (s *Service) SiteWideEgressPresent(ctx context.Context) (bool, error) {
+	obj, err := s.api.GetClusterScoped(ctx, sandbox.CNPGroup, sandbox.CNPVersion, "ciliumclusterwidenetworkpolicies", SiteWideEgress)
+	switch {
+	case err != nil:
+		return false, err
+	case obj == nil:
+		return false, nil
+	case obj["kind"] != "CiliumClusterwideNetworkPolicy" || digStr(obj, "metadata", "name") != SiteWideEgress:
+		return false, fmt.Errorf("the read of %s answered with something else", SiteWideEgress)
+	}
+	return true, nil
 }
 
 func forbidden(err error) bool {

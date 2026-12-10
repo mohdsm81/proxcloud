@@ -744,8 +744,12 @@ other route but `DELETE` answers `403 functions are not offered here` (`503 func
 portal without a function service; `503` for whatever starts usage while the job scheduler is off). The bodies, the statuses, what is refused as not offered (`gpu`, `source`, `domains`: `400`; `exposure: public`
 and `publicRateLimit` where the provider's `config.sandbox.functions.public` block is off or does not name the
 project: `400`; public endpoints are not offered yet, and the block is off by default), the public endpoint (`exposure`,
-`auth`, `publicRateLimit`, the mark on the Deployment), a key the
-route does not take and a number written as `0` (`400` both), the
+`auth`, `publicRateLimit`, the mark on the Deployment), the outbound rules (`network {allowInternet, allowOut,
+denyOut}`: rules that keep anything out are refused with the reason where the cluster cannot take the function's
+policy, `400`, and `allowInternet: false` also unless the cluster's site-wide internet allow for functions reads as
+gone, `400` or `503` (an allow list is not offered yet: no chart lets the portal read that allow); a change of the
+rules of a function that has its policy is refused, `400`, where the cluster no longer takes it; a rollback that widens them answers a `warning`), a key the route does not take and a number written
+as `0` (`400` both), the
 write-only `secrets` and `registryAuth` (`503` and nothing stored without the portal's encryption key), the quota (`429`) and the off states are in
 [managed-functions.md](managed-functions.md). The operator sets a project's function quota with
 `PUT /api/v1/admin/project/{id}/function-quota` (`{functions, vcpus, ramMb}`, each a non-negative integer and

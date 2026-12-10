@@ -202,3 +202,112 @@ func TestEgressPolicySandboxRenders(t *testing.T) {
 		t.Errorf("a sandbox's policy differs from %s (err %v):\n%s", golden, err, b)
 	}
 }
+
+// Restrictive is what needs the site-wide allow gone; Within is how a rollback tells that its rules widen. Within
+// says false whenever it cannot show the containment from CIDRs and names: a name may resolve anywhere.
+func TestNetworkRestrictiveAndWithin(t *testing.T) {
+	f := false
+	n := func(allowInternet *bool, allow, deny []string) *Network {
+		return &Network{AllowInternet: allowInternet, AllowOut: allow, DenyOut: deny}
+	}
+	open, wideOpen := (*Network)(nil), n(nil, []string{"203.0.113.9"}, nil)
+	denyNet, denyHost := n(nil, nil, []string{"198.51.100.0/24"}), n(nil, nil, []string{"198.51.100.7"})
+	denyExcept := n(nil, []string{"198.51.100.0/25"}, []string{"198.51.100.0/24"})
+	allowNet, allowHost := n(&f, []string{"203.0.113.0/24"}, nil), n(&f, []string{"203.0.113.9"}, nil)
+	allowName, allowWild := n(&f, []string{"api.example.com"}, nil), n(&f, []string{"*.example.com"}, nil)
+	nothing := n(&f, nil, nil)
+
+	for _, c := range []struct {
+		name string
+		n    *Network
+		want bool
+	}{{"nil", open, false}, {"allowOut alone", wideOpen, false}, {"a deny", denyNet, true}, {"an allow list", allowNet, true},
+		{"nothing out", nothing, true}, {"0.0.0.0/0 in denyOut", n(nil, nil, []string{"0.0.0.0/0"}), true}, {"unparsable", n(nil, nil, []string{"x"}), true}} {
+		if got := c.n.Restrictive(); got != c.want {
+			t.Errorf("Restrictive(%s) = %v", c.name, got)
+		}
+	}
+	// The allow-list mode alone: denies keep out by a deny, which holds over any allow.
+	for _, c := range []struct {
+		name string
+		n    *Network
+		want bool
+	}{{"nil", open, false}, {"a deny", denyNet, false}, {"a deny with an exception", denyExcept, false}, {"an allow list", allowNet, true},
+		{"nothing out", nothing, true}, {"0.0.0.0/0 in denyOut", n(nil, nil, []string{"0.0.0.0/0"}), true}, {"unparsable", n(nil, nil, []string{"x"}), true}} {
+		if got := c.n.AllowList(); got != c.want {
+			t.Errorf("AllowList(%s) = %v", c.name, got)
+		}
+	}
+	// The same rules in another form are the same; other rules are not.
+	tr := true
+	for _, c := range []struct {
+		name string
+		n, m *Network
+		want bool
+	}{
+		{"{} and none", &Network{}, open, true},
+		{"allowInternet true and none", n(&tr, nil, nil), open, true},
+		{"an empty denyOut", n(&f, []string{"203.0.113.0/24"}, []string{}), allowNet, true},
+		{"allowInternet false and 0.0.0.0/0", n(nil, []string{"203.0.113.0/24"}, []string{"0.0.0.0/0"}), allowNet, true},
+		{"another order", n(&f, []string{"203.0.113.0/24", "198.51.100.0/24"}, nil), n(&f, []string{"198.51.100.0/24", "203.0.113.0/24"}, nil), true},
+		{"a repeat", n(&f, []string{"203.0.113.0/24", "203.0.113.0/24"}, nil), allowNet, true},
+		{"an address and its /32", n(&f, []string{"203.0.113.9/32"}, nil), allowHost, true},
+		{"an unmasked prefix", n(&f, []string{"203.0.113.77/24"}, nil), allowNet, true},
+		{"a name in upper case", n(&f, []string{"API.Example.com"}, nil), allowName, true},
+		{"denies in another order", n(nil, nil, []string{"198.51.100.7", "198.51.100.0/24"}), n(nil, nil, []string{"198.51.100.0/24", "198.51.100.7/32"}), true},
+		{"resolvers on the open internet", &Network{DNSServers: &[]string{"9.9.9.9"}}, open, true},
+		{"resolvers beside no name", &Network{AllowInternet: &f, AllowOut: []string{"203.0.113.0/24"}, DNSServers: &[]string{"9.9.9.9"}}, allowNet, true},
+		{"the default resolver named", &Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"8.8.8.8", "8.8.8.8"}}, allowName, true},
+		{"a deny and none", denyNet, open, false},
+		{"another allow list", allowHost, allowNet, false},
+		{"a resolver beside a name", &Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"9.9.9.9"}}, allowName, false},
+		{"no resolver beside a name", &Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{}}, allowName, false},
+		{"an allow list and the same CIDRs open", n(nil, []string{"203.0.113.0/24"}, nil), allowNet, false},
+		{"another name", allowWild, allowName, false},
+		{"one name more", n(&f, []string{"api.example.com", "b.example.com"}, nil), allowName, false},
+		{"names in another order, one twice", n(&f, []string{"b.example.com", "api.example.com", "b.example.com"}, nil), n(&f, []string{"api.example.com", "b.example.com"}, nil), true},
+		{"resolvers in another order", &Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"9.9.9.9", "1.1.1.1"}},
+			&Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"1.1.1.1", "9.9.9.9"}}, true},
+		{"a deny twice", n(nil, nil, []string{"198.51.100.0/24", "198.51.100.0/24"}), denyNet, true},
+		{"resolvers beside a name on the open internet", &Network{AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"9.9.9.9"}}, n(nil, []string{"api.example.com"}, nil), true},
+		{"rules that do not parse and none", n(nil, nil, []string{"x"}), open, false},
+		{"rules that do not parse, twice", n(nil, nil, []string{"x"}), n(nil, nil, []string{"x"}), true},
+		{"rules that do not parse and others", n(nil, nil, []string{"x"}), n(nil, nil, []string{"y"}), false},
+		{"a network and its half in another order", n(&f, []string{"203.0.113.0/25", "203.0.113.0/24"}, nil), n(&f, []string{"203.0.113.0/24", "203.0.113.0/25"}, nil), true},
+	} {
+		if got := c.n.Same(c.m); got != c.want {
+			t.Errorf("%s: Same = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		n, m *Network
+		want bool
+	}{
+		{"anything within the open internet", allowName, open, true},
+		{"the open internet within a deny", open, denyNet, false},
+		{"allowOut alone is the open internet", wideOpen, open, true},
+		{"a wider deny within a narrower", denyNet, denyHost, true},
+		{"a narrower deny within a wider", denyHost, denyNet, false},
+		{"a deny with an exception within the deny", denyExcept, denyNet, false},
+		{"a deny within the deny with that exception", denyNet, denyExcept, true},
+		{"an allow list outside a deny", allowNet, denyNet, true},
+		{"an allow list into a deny", n(&f, []string{"198.51.100.0/26"}, nil), denyNet, false},
+		{"an allow list into a deny's exception", n(&f, []string{"198.51.100.0/26"}, nil), denyExcept, true},
+		{"a name beside a deny", allowName, denyNet, false},
+		{"a host within its network", allowHost, allowNet, true},
+		{"a network within one host", allowNet, allowHost, false},
+		{"the open internet within an allow list", open, allowNet, false},
+		{"a name within its wildcard", allowName, allowWild, true},
+		{"a wildcard within one name", allowWild, allowName, false},
+		{"two labels under a wildcard", n(&f, []string{"a.b.example.com"}, nil), allowWild, false},
+		{"a name within an allow list of CIDRs", allowName, allowNet, false},
+		{"nothing within an allow list", nothing, allowHost, true},
+		{"a name with another resolver", &Network{AllowInternet: &f, AllowOut: []string{"api.example.com"}, DNSServers: &[]string{"9.9.9.9"}}, allowName, false},
+	} {
+		if got := c.n.Within(c.m); got != c.want {
+			t.Errorf("%s: Within = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

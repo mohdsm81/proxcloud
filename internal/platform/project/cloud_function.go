@@ -162,7 +162,8 @@ type functionDoc struct {
 	// was minted. The token itself is kept nowhere; the hash is never rendered either.
 	TokenSHA256 string     `json:"tokenSha256,omitempty"`
 	TokenSetAt  *time.Time `json:"tokenSetAt,omitempty"`
-	// EgressPolicyAt is when the function's own egress policy was first written, after the write (recordEgress).
+	// EgressPolicyAt is when the function's own egress policy was first written, after the write (recordEgress,
+	// syncEgress): from then on a policy of this function is on the cluster, and holds the serving outbound rules.
 	// Absent while the cluster does not let the portal write one: the function reaches the internet by the site-wide
 	// allow alone, and that allow must stay until every function of the provider has this.
 	EgressPolicyAt *time.Time `json:"egressPolicyAt,omitempty"`
@@ -411,6 +412,9 @@ type functionDeployment struct {
 	Message     string     `json:"message,omitempty"` // why it failed: one of function.Reasons, or the portal's own words
 	CreatedAt   *time.Time `json:"createdAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	// refused: the cluster refused the deployment's apply at its egress policy, before anything of it was written
+	// (function.Service.Apply writes the policy first). Known only to the request that started it, never stored.
+	refused bool
 }
 
 // Function statuses of the API.
@@ -478,6 +482,8 @@ type functionView struct {
 	LastActiveAt      *time.Time             `json:"lastActiveAt,omitempty"`
 	CreatedAt         *time.Time             `json:"createdAt,omitempty"`
 	UpdatedAt         *time.Time             `json:"updatedAt,omitempty"`
+	// Warning is what the answer of a change says on top of the function: a rollback that widens its outbound rules.
+	Warning string `json:"warning,omitempty"`
 }
 
 // fnCaller is an authenticated function request: who, which project, and the location the request is about (the
@@ -713,6 +719,10 @@ func functionHTTPError(err error) (status int, msg string, ok bool) {
 		return http.StatusForbidden, errFunctionsOff.Msg, true
 	case errors.Is(err, errFunctionBusy), errors.Is(err, errFunctionSuspended):
 		return http.StatusConflict, err.Error(), true
+	case errors.Is(err, errNetworkKept): // a change of the rules the function's policy could not follow
+		return http.StatusBadRequest, errNetworkKept.Msg, true
+	case errors.Is(err, function.ErrEgressForbidden): // outbound rules that keep anything out, and no verb to write them
+		return http.StatusBadRequest, errNetworkNoVerb.Msg, true
 	case errors.Is(err, kamajik8s.ErrUnreachable):
 		return http.StatusServiceUnavailable, "functions are not available", true
 	case errors.As(err, &kerr):
@@ -732,7 +742,27 @@ func functionHTTPError(err error) (status int, msg string, ok bool) {
 func sameSnapshot(a, b function.Snapshot) bool {
 	return a.Image == b.Image && a.Port == b.Port && a.CPUMillis == b.CPUMillis && a.MemoryMi == b.MemoryMi &&
 		maps.Equal(a.Env, b.Env) && slices.Equal(a.Command, b.Command) && slices.Equal(a.Args, b.Args) &&
-		a.SecretsVersion == b.SecretsVersion && registryVersion(a.RegistryAuth) == registryVersion(b.RegistryAuth)
+		a.SecretsVersion == b.SecretsVersion && registryVersion(a.RegistryAuth) == registryVersion(b.RegistryAuth) &&
+		a.Network.Same(b.Network)
+}
+
+// functionNetwork takes the network block of a body (given) into spec, strictly (sandbox.NetworkFromData): a key it
+// does not know or a rule the policy cannot carry is refused, never ignored. null removes the rules; absent keeps them.
+func functionNetwork(given map[string]json.RawMessage, spec *function.Spec) error {
+	raw, ok := given["network"]
+	if !ok {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return errBadFunctionBody
+	}
+	n, err := sandbox.NetworkFromData(v)
+	if err != nil {
+		return httpx.BadRequest(err.Error())
+	}
+	spec.Network = n
+	return nil
 }
 
 // errBadFunctionBody is all a caller is told of a body that does not decode. The decoder's own words quote the body,
@@ -968,7 +998,7 @@ func (h *Handler) functionCreate(w http.ResponseWriter, r *http.Request) {
 	describeSecrets(&spec.Snapshot, secrets) // never what the body says
 	spec.RegistryAuth = nil                  // nor of the credentials
 	fc := c.fs.Config()
-	if err := publicRefused(given, &spec, fc); err != nil {
+	if err := cmp.Or(publicRefused(given, &spec, fc), functionNetwork(given, &spec)); err != nil {
 		h.fail(w, err)
 		return
 	}
@@ -987,6 +1017,10 @@ func (h *Handler) functionCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		h.fail(w, httpx.BadRequest(err.Error()))
+		return
+	}
+	if err := h.networkRefused(ctx, c.fs, c.es.ID, spec.Network); err != nil {
+		h.fail(w, err)
 		return
 	}
 	if err := h.functionUsageGate(ctx, c); err != nil {
@@ -1125,6 +1159,9 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := given["publicRateLimit"]; ok {
 		spec.PublicRateLimit = nil
 	}
+	if _, ok := given["network"]; ok {
+		spec.Network = nil
+	}
 	spec.SecretNames, spec.RegistryAuth = nil, nil // what the body says of them is dropped below: not into the function's own
 	var req struct {
 		Secrets      map[string]*string `json:"secrets"`
@@ -1167,7 +1204,7 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 	// Scale settings the platform has narrowed since they were stored are clamped at run time anyway: an update
 	// that does not touch them must not fail on them.
 	fc := c.fs.Config()
-	if err := publicRefused(given, &spec, fc); err != nil {
+	if err := cmp.Or(publicRefused(given, &spec, fc), functionNetwork(given, &spec)); err != nil {
 		h.fail(w, err)
 		return
 	}
@@ -1203,6 +1240,13 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.fail(w, httpx.BadRequest(err.Error()))
 		return
+	}
+	network := !spec.Network.Same(fn.Network)
+	if network {
+		if err := h.networkRefused(ctx, c.fs, c.es.ID, spec.Network); err != nil {
+			h.fail(w, err)
+			return
+		}
 	}
 	now := time.Now().UTC()
 	scale := spec.MinInstances != fn.MinInstances || spec.IdleSeconds != fn.IdleSeconds || spec.MaxInstances != fn.MaxInstances || spec.Concurrency != fn.Concurrency
@@ -1274,6 +1318,11 @@ func (h *Handler) functionUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		verb = "DEPLOY"
+		// Audited as soon as the deployment runs, before a later step can end the request: it brings its rules
+		// whatever the mark below does.
+		if network {
+			h.networkAudit(c, fn, spec.Network)
+		}
 	} else if err := h.fns.DB().WithTx(ctx, settle); err != nil {
 		h.functionFail(w, err)
 		return
@@ -1472,6 +1521,15 @@ func (h *Handler) functionRollback(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, httpx.BadRequest(err.Error()))
 		return
 	}
+	// Its outbound rules come back with it: held to what the location can enforce today, as an update's are.
+	network := !snap.Network.Same(fn.Network)
+	widened := network && !snap.Network.Within(fn.Network)
+	if network {
+		if err := h.networkRefused(ctx, c.fs, c.es.ID, snap.Network); err != nil {
+			h.fail(w, err)
+			return
+		}
+	}
 	hold := fnHold{CPUMillis: max(fn.CPUMillis, snap.CPUMillis), MemoryMi: max(fn.MemoryMi, snap.MemoryMi), Instances: fn.MaxInstances}
 	reserve := func(tc context.Context) error { return h.reserveFunction(tc, c, fn, hold) }
 	if err := h.ensureFunctionNamespace(ctx, c); err != nil {
@@ -1483,7 +1541,14 @@ func (h *Handler) functionRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.functionAudit(c, fn, nil, "CLOUD_RESOURCE_ACTION", "ROLLBACK")
-	httpx.OK(w, h.functionLive(ctx, c, fn))
+	if network {
+		h.networkAudit(c, fn, snap.Network)
+	}
+	v := h.functionLive(ctx, c, fn)
+	if widened {
+		v.Warning = fmt.Sprintf("the outbound rules widen: deployment %d lets the function reach more than the rules it had until now", dep.Seq)
+	}
+	httpx.OK(w, v)
 }
 
 // functionAction: suspend stops the function and keeps it stopped (the proxy answers 503, a wake is refused); resume
@@ -1637,8 +1702,8 @@ func (h *Handler) functionLogs(w http.ResponseWriter, r *http.Request) {
 // functionAudit emits the cloud-resource audit event of a function change, carrying the function's cloud row (read
 // here when the caller has none; a missing row degrades to a project event, never to no event). Its metadata names
 // the function, its image, the deployment the change made and the NAMES of its secrets. Never a value: neither of a
-// secret, nor of env, nor a registry password.
-func (h *Handler) functionAudit(c *fnCaller, fn *functionDoc, row *cloud.CloudResource, action, verb string) {
+// secret, nor of env, nor a registry password. extra goes into the metadata as it is.
+func (h *Handler) functionAudit(c *fnCaller, fn *functionDoc, row *cloud.CloudResource, action, verb string, extra ...map[string]any) {
 	if row == nil {
 		row, _ = h.cloud.FindByServiceIDAndExternalID(context.Background(), fn.ServiceID, fn.ID)
 	}
@@ -1656,6 +1721,9 @@ func (h *Handler) functionAudit(c *fnCaller, fn *functionDoc, row *cloud.CloudRe
 	}
 	if fn.Exposure == function.ExposurePublic { // the choice, never the token nor its hash
 		ev.ResourceMetadata["exposure"], ev.ResourceMetadata["auth"] = fn.Exposure, cmp.Or(fn.Auth, function.AuthToken)
+	}
+	for _, m := range extra {
+		maps.Copy(ev.ResourceMetadata, m)
 	}
 	h.audit.LogAsync(ev)
 }
