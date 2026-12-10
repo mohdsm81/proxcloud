@@ -56,14 +56,20 @@ type CreateServerReq struct {
 	// AssignIP picks net0's fixed address once the vmid is known, on a vnet whose zone has no
 	// DHCP (nil = the zone's DHCP serves it). The caller owns the allocation and releases it
 	// when CreateServer fails.
-	AssignIP func(ctx context.Context, vmid int) (ip string, prefix int, gateway string, err error)
+	AssignIP func(ctx context.Context, vmid int) (ip string, prefix int, gateway string, err error) `json:"-"`
 	// Seed writes the server's NoCloud seed before its first boot (nil = PVE's own drive).
-	Seed func(ctx context.Context, node string, vmid int) error
+	Seed func(ctx context.Context, node string, vmid int) error `json:"-"`
+	// BuildName names the clone until the server is whole ("" = a new one, NewBuildName). A create that runs as a job
+	// records it before the clone, so the job's next run finds what a run cut off left (building.go).
+	BuildName string `json:"-"`
+	// Cloned runs once PVE has accepted the clone, with the clone's vmid: a job records it, to find the server again
+	// should its run stop after the rename. An error undoes the clone.
+	Cloned func(ctx context.Context, vmid int) error `json:"-"`
 	// EgressDeny creates the server with its outbound traffic filtered (egressPolicy deny, egress.go): RecordEgress
 	// stores what was asked first, then the platform's DNS rules, then policy_out DROP, all before the first boot.
 	// false = policy_out ACCEPT, written explicitly whatever the clone inherited.
 	EgressDeny   bool
-	RecordEgress func(ctx context.Context, vmid int, uuid string) error
+	RecordEgress func(ctx context.Context, vmid int, uuid string) error `json:"-"`
 	// SpreadGroup rides the VM's tags: the scheduler keeps a group's members apart.
 	SpreadGroup string
 	// LoadBalancerID marks the VM as a load balancer's appliance ("" for a tenant's server).
@@ -71,7 +77,7 @@ type CreateServerReq struct {
 	// StillWanted is asked once more just before the build gets its name (nil = not asked): an error undoes the
 	// create and is its answer. The platform passes its gate on new usage, so a project that started its deletion
 	// during the minutes of a create does not end up with a server its teardown has already passed by.
-	StillWanted func(ctx context.Context) error
+	StillWanted func(ctx context.Context) error `json:"-"`
 	// createdUnix is the identity stamp, set by CreateServer.
 	createdUnix int64
 }
@@ -124,7 +130,7 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 
 	// vmid: NextID is racy by design — retry a fresh id on "already exists".
 	// The clone is made under a build name and gets req.Name in the last write before the start (building.go).
-	buildName := newBuildName(nowUTC())
+	buildName := cmp.Or(req.BuildName, NewBuildName())
 	var vmid int
 	var upid UPID
 	for attempt := 0; ; attempt++ {
@@ -144,6 +150,11 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 			continue
 		}
 		return nil, fmt.Errorf("pve create: clone: %w", err)
+	}
+	if req.Cloned != nil {
+		if err := req.Cloned(ctx, vmid); err != nil {
+			return nil, s.undoClone(ctx, vmid, upid, buildName, fmt.Errorf("pve create: record the clone: %w", err))
+		}
 	}
 	if err := s.C.WaitTask(ctx, upid); err != nil {
 		// The task was accepted: whatever the wait says, a clone may exist or still be written.
@@ -289,7 +300,7 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 	}
 	if startErr != nil {
 		slog.Warn("pve create: the server was created but did not start", "project", req.ProjectID, "vmid", vmid, "node", node, "err", startErr)
-		cr.Data[DataCreateWarning] = "The server was created but could not be started. Start it from its page; if it does not start, contact support."
+		cr.Data[DataCreateWarning] = createNotStarted
 	}
 	return cr, nil
 }
@@ -297,6 +308,60 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 // DataCreateWarning is the key, on the row a create answers with, of what the create could not do on a server it
 // still made (it did not start). The next sync writes the row without it.
 const DataCreateWarning = "createWarning"
+
+const createNotStarted = "The server was created but could not be started. Start it from its page; if it does not start, contact support."
+
+// ResumedServer is the server a create made whole before its run stopped (a restart after the rename): vmid holds
+// req.Name, with the portal's tag, in the project's pool. It is started if it does not run and req.StillWanted lets
+// it (a project suspended or being deleted since keeps it stopped), and read back as CreateServer answers. nil = vmid
+// holds no such server, so nothing of that run is left there. ErrBuildBusy: vmid is on a node that is down, so
+// whether it holds the server cannot be told yet.
+func (s *Service) ResumedServer(ctx context.Context, req CreateServerReq, vmid int) (*cloud.CloudResource, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	rows, err := s.C.ClusterResources(ctx, "vm")
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if r.Type != "qemu" || r.VMID != vmid {
+			continue
+		}
+		if r.Pool != s.PoolFor(req.ProjectID) || r.Template == 1 {
+			return nil, nil
+		}
+		if r.NodeDown {
+			return nil, ErrBuildBusy
+		}
+		cfg, err := s.C.GetVMConfig(ctx, r.Node, vmid)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Str("name") != req.Name || !hasTag(cfg.Str("tags"), TagManaged) {
+			return nil, nil
+		}
+		req.createdUnix, _ = strconv.ParseInt(CreatedStamp(cfg.Str("tags")), 10, 64)
+		st, err := s.C.GetVMStatus(ctx, r.Node, vmid)
+		if err != nil {
+			return nil, err
+		}
+		var startErr error
+		if st.Status != "running" && (req.StillWanted == nil || req.StillWanted(ctx) == nil) {
+			if up, err := s.C.StartVM(ctx, r.Node, vmid); err != nil {
+				startErr = err
+			} else {
+				startErr = s.C.WaitTask(ctx, up)
+			}
+		}
+		cr, err := s.readBackServer(ctx, r.Node, vmid, req)
+		if err == nil && startErr != nil {
+			slog.Warn("pve create: the resumed server did not start", "project", req.ProjectID, "vmid", vmid, "err", startErr)
+			cr.Data[DataCreateWarning] = createNotStarted
+		}
+		return cr, err
+	}
+	return nil, nil
+}
 
 // growRootDisk grows the boot disk to gib, and does nothing for a disk that is already that large or a VM without
 // one of the boot slots. The sizes are compared in bytes, as ResizeServer does: ParseDisks rounds up, so a 3584M disk

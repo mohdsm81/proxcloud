@@ -200,7 +200,8 @@ func (h *Handler) pveQuotaUsageOf(ctx context.Context, projectID, svcID string, 
 func pveUsageOf(rows []cloud.CloudResource, svcID string) pveQuotaDemand {
 	var u pveQuotaDemand
 	for i := range rows {
-		if rows[i].ServiceID != svcID {
+		// A server still being built is held by its reservation, and one whose create failed holds nothing.
+		if rows[i].ServiceID != svcID || rows[i].PendingCreate() {
 			continue
 		}
 		switch rows[i].Type {
