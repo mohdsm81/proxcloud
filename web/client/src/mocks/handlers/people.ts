@@ -16,16 +16,23 @@ function pageByCursor<T extends { id?: string }>(items: T[], query: URLSearchPar
 
 on("GET /organizations/:orgId/members", () => ({ data: db.orgMembers }))
 // An invitation, not a membership: the same answer for any address. This mock site sends no mail.
+type OrgInvite = { id: string; email: string; role: string; projectIds: string[] | null; expiresAt: string; mailConfigured: boolean; inviteUrl: string }
+let orgInvites: OrgInvite[] = []
 on("POST /organizations/:orgId/member", ({ opts }) => {
-  const body = opts.body as { email?: string; role?: string }
+  const body = opts.body as { email?: string; role?: string; projectIds?: string[] }
   const id = db.nextId("orginv")
-  return {
-    data: {
-      id, email: body.email ?? "", role: body.role ?? "MEMBER", expiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
-      mailConfigured: false, inviteUrl: `${window.location.origin}/join-organization?invite-token=tok-${id}`,
-    },
+  // Stands for the form the API stores an address in (equal for ASCII); the same address again replaces its invitation.
+  const inv = {
+    id, email: (body.email ?? "").trim().toLowerCase(), role: body.role ?? "MEMBER", projectIds: body.projectIds ?? null,
+    expiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
+    mailConfigured: false, inviteUrl: `${window.location.origin}/join-organization?invite-token=tok-${id}`,
   }
+  orgInvites = orgInvites.filter((x) => x.email !== inv.email)
+  orgInvites.push(inv)
+  const { projectIds: _, ...answer } = inv
+  return { data: answer }
 })
+on("GET /organizations/:orgId/invites", () => ({ data: orgInvites }))
 on("PUT /organizations/:orgId/member/:sub/role", ({ params, opts }) => {
   const m = db.orgMembers.find((x) => x.sub === params.sub)
   if (m) m.role = (opts.body as { role?: string })?.role ?? m.role
