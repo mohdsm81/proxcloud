@@ -523,9 +523,15 @@ func (s *Credentials) Update(ctx context.Context, owner, id, name, token string,
 }
 
 // Delete removes a credential, and first what a check left at the provider. A token the provider refuses does not keep
-// its row: the answer then names the records that stay. inUse refuses a token that something still writes with; it runs in the
-// transaction that deletes the row.
-func (s *Credentials) Delete(ctx context.Context, owner, id string, inUse func(context.Context, string) error) (*Credential, []Record, error) {
+// its row: the answer then names the records that stay. inUse, when there is one, refuses a token that something needs
+// (Access.InUse): once before the provider is asked for anything, and again in the transaction that deletes the row.
+func (s *Credentials) Delete(ctx context.Context, owner, id string, inUse func(ctx context.Context, id string) error) (*Credential, []Record, error) {
+	if inUse == nil {
+		inUse = func(context.Context, string) error { return nil }
+	}
+	if err := inUse(ctx, id); err != nil {
+		return nil, nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, checkLimit)
 	defer cancel()
 	c, err := s.claim(ctx, owner, id)
@@ -539,8 +545,8 @@ func (s *Credentials) Delete(ctx context.Context, owner, id string, inUse func(c
 	return c, c.records(), nil
 }
 
-// remove deletes the claimed row, or gives it back.
-func (s *Credentials) remove(ctx context.Context, c *Credential, inUse func(context.Context, string) error) error {
+// remove deletes the claimed row, or gives it back. inUse is nil or as in Delete.
+func (s *Credentials) remove(ctx context.Context, c *Credential, inUse func(ctx context.Context, id string) error) error {
 	err := s.held(ctx, c, func(tc context.Context) error {
 		if inUse != nil {
 			if err := inUse(tc, c.ID); err != nil {

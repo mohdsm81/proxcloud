@@ -19,13 +19,24 @@ type Access struct {
 	Owner, Sub  string
 	// Allowed asks again, in the transaction that stores a token, whether the caller may still do it.
 	Allowed func(context.Context) error
-	// InUse refuses to delete a token that something still writes with, in the transaction that deletes it. nil: nothing does.
-	InUse func(ctx context.Context, credentialID string) error
 	// Replaced is told that a credential has another token. nil: nobody asks.
 	Replaced func(context.Context, *Credential)
 	// Audit records a change (CREATE, UPDATE, DELETE) or a check (CHECK) with what is safe to keep. nil: the caller's
 	// router does it.
 	Audit func(action string, c *Credential, check *CheckResult)
+	// Authorities are the certificate authorities the owner can choose. None: the site gets no certificates by itself.
+	Authorities []Authority
+	// InUse refuses the deletion of a token that something needs. nil: nothing uses one. It is asked again in the transaction
+	// that deletes the token, and there takes a lock that the deletion of another token and a change of what needs one wait
+	// for: of the last two tokens, deleted at once, one stays.
+	InUse func(ctx context.Context, id string) error
+}
+
+// Authority is a certificate authority as the forms offer it. Public: every client trusts its certificates.
+type Authority struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Public bool   `json:"public"`
 }
 
 // Gate decides about one request and answers a refusal itself. change: the request stores, uses or removes a token.
@@ -33,7 +44,7 @@ type Gate func(w http.ResponseWriter, r *http.Request, change bool) (*Access, bo
 
 // Routes registers the credential routes below prefix, the same for a project and for the site:
 //
-//	GET    {prefix}/certificate-options               the DNS providers, with the fields of their forms
+//	GET    {prefix}/certificate-options               the DNS providers, with the fields of their forms, and the authorities
 //	GET    {prefix}/dns-credentials                   the tokens: name, domains, what was proved; never the token
 //	POST   {prefix}/dns-credentials                   {name, provider, token}
 //	PUT    {prefix}/dns-credentials/{credId}          {name?, token?}
@@ -57,8 +68,12 @@ func Routes(r chi.Router, prefix string, gate Gate) {
 			httpx.OK(w, out)
 		}
 	}
-	r.Get(prefix+"/certificate-options", handle(false, func(*Access, *http.Request) (any, error) {
-		return map[string]any{"providers": Providers}, nil
+	r.Get(prefix+"/certificate-options", handle(false, func(a *Access, _ *http.Request) (any, error) {
+		out := map[string]any{"providers": Providers}
+		if len(a.Authorities) > 0 {
+			out["authorities"] = a.Authorities
+		}
+		return out, nil
 	}))
 	r.Get(prefix+"/dns-credentials", handle(false, func(a *Access, r *http.Request) (any, error) {
 		return a.Credentials.List(r.Context(), a.Owner)
