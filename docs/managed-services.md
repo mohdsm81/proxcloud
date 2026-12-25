@@ -178,7 +178,7 @@ install goes on: the platform works either way. What must never be done on such 
 The safe way is to leave VM 9999 as it is, and to give no new guest that id. This release does not change
 the id the plugin uses. ProxCloud asks Proxmox for the lowest free id when it creates a VM, so on a
 cluster with many guests, or with a datacenter `next-id` range that reaches 9999, a server of a tenant
-can get it. Its own delete of a VM sets `destroy-unreferenced-disks`, except for a VM with id 9999:
+can get it. Its own delete of a server sets `destroy-unreferenced-disks`, except for a VM with id 9999:
 that one is destroyed without the flag, so the CSI volumes stay. A machine of a Kubernetes cluster never gets this id from
 [provider build](#the-provider-image) `-pc.4` on.
 Not tried on a lab: the two commands above against a VM 9999 with CSI volumes present, and the two
