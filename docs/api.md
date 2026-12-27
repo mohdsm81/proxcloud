@@ -110,7 +110,7 @@ Wait until every API replica is upgraded before using these logins. Older replic
 
 ### Operator disk migrations
 
-For the console workflow, see the [Migration guide](../web/admin/src/docs/content/platform-admin/cloud/migration.md).
+For setup, rollback and the beta status of ESXi, see [Move a VM from another site](cloud-integration.md#move-a-vm-from-another-site).
 
 The `x-admin-paths` extension in `/openapi.json` lists these operator routes separately from customer `paths`.
 `GET /api/v1/admin/migrations` lists copies, newest first. `GET /api/v1/admin/migrations/{id}` reads one. Both require `admin:service:read`.
@@ -118,7 +118,7 @@ For a `ready` copy, the list adds `projectInactive: true` if its original projec
 All writes require `admin:service:manage` and `admin:project:update`. A successful write returns 202 with the record in `data`, or an array of results for Go live.
 
 `POST /api/v1/admin/migrations` takes `serviceId`, `projectId`, `node`, `storage` (target) and `disks`, an ordered array of 1–16 distinct volume IDs such as `files:import/system.qcow2`.
-Use raw, qcow2 or vmdk files already on an import store. Each virtual disk may be up to 200 GiB. Do not change the files during the copy.
+Use raw, qcow2 or vmdk files already on an import store. Files must not have a backing file. The API refuses ESXi storage as a source or target. Each virtual disk may be up to 200 GiB. Do not change the files during the copy.
 Set `firmware` to match the source: `bios` (default) or `uefi`. UEFI uses OVMF and keeps a separate variables disk (`vm.disks.efidisk0`) on the target store. It holds 1 GiB of disk quota while in staging. Do not include it in `disks`.
 The project must be active and attached to an enabled provider. The record holds one server and its disk quota until cancellation or handover. Copies run one at a time per store, across the cluster for shared storage and per node for local storage.
 
@@ -502,14 +502,14 @@ are paused on this site until its operator finishes a repair. Try again after th
 The second has its reason on the provider (`config.networkChanges`, below). A
 `SET_SNAT` to the value the subnet has already answers `200` and applies nothing.
 
-Project public-network policy: `GET /api/v1/project/{id}/public-networks` lists
+<a id="project-public-network-policy"></a>Project public-network policy: `GET /api/v1/project/{id}/public-networks` lists
 the external (public) networks the project is allowed to use, and
 `PUT /api/v1/admin/project/{id}/public-networks` (operator console surface) sets
 the project's `publicNetworkIds` allow-list. `null` or an omitted field allows
 all public networks; `[]` allows none. A bare `networkId` allows that network
 on every attached provider that has it. `serviceId/networkId` allows it only
 on the named provider. Both forms can appear in the same list. The GET response
-and the `networkId` in a server action still use bare network IDs.
+and the `networkId` in a server action still use bare network IDs. For more than one Proxmox provider, the operator console saves specific selections as `serviceId/networkId`. Older API versions ignore qualified entries. After rollback review and save the allow-list again, checking that a bare ID does not grant unintended access on another cluster.
 
 There are no floating IPs on Proxmox: public reachability is the
 server action `ATTACH_PUBLIC_NETWORK` / `DETACH_PUBLIC_NETWORK` on
@@ -1163,6 +1163,8 @@ Load balancers on a Proxmox service (`type: LOAD_BALANCER`; [cloud-integration.m
     For [DigitalOcean](dns-providers.md#digitalocean) use `provider: "digitalocean"` and put a personal access token in
     `fields.token`. The portal uses it for certificates only. The `domain:read` and `domain:update` scopes let the token
     change DNS records on every domain in the team. Use the CNAME instead if offered. Tested against a fake API only.
+    For [deSEC](dns-providers.md#desec) use `provider: "desec"` and put an API token in `fields.token`. It is for
+    certificates only and has been tested against a fake API only. Limit the token to TXT writes at each exact challenge name.
   - `PUT .../dns-credentials/{credId}` with `name`, `fields` or both. A rename alone keeps the key. Send the full set
     of fields to replace it. This repeats the read and clears old write checks. The provider cannot change.
     Both POST and PUT still take a top-level `token` instead of `fields` for Cloudflare. Sending both is a `400`.

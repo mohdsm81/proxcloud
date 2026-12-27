@@ -354,6 +354,8 @@ check it against the downloaded file, set `RUNSC_VERSION` and `RUNSC_SHA256` tog
 
 ### 1.2 Layer 0: the sandbox network in the isolation rules
 
+On **Managed services**, check `sandbox-dns` before building a shared or separate sandbox cluster. If all resolvers would be blocked by isolation, a new deployment is refused. A partly blocked list, or an already registered deployment of this installation, gets a warning. Set `spec.sandbox.dns` to resolvers outside those blocked ranges that the sandbox machines can reach. The check compares the rules; it does not send a live DNS query.
+
 The provider's `network.sandboxCidrs` adds the sandbox subnet to the cluster firewall isolation set in both
 directions ([C4.1](architecture/c4/c4-code.md#c41-tenant-network-isolation)): tenant pool to the sandbox, and sandbox
 to the tenant pool, the node management networks and `blockedCidrs`. These rules see routed traffic, which is what
@@ -1318,18 +1320,19 @@ SDK ──REST, X-API-Key──► proxcloud-api /e2b/*  (E2B_API_URL=https://<a
 
 ### 5.1 Keys
 
-A sandbox API key is `e2b_` and 40 hex digits. It belongs to one project and acts as the member who created it; every
+A member's sandbox API key is `e2b_` and 40 hex digits. It acts as the member who created it; every
 call checks again that this member may manage cloud resources in the project, so removing the member stops the key.
+A [service account key](api.md#project-service-accounts) starts with `e2b_sa_` and uses the account's level instead.
 Only its SHA-256 is stored (table `sandbox_api_keys`, the hash is the id): a database read never yields a usable key.
 The client console's Sandboxes > API keys tab, or `GET`/`POST`/`DELETE /api/v1/project/{id}/sandbox-api-keys[/{keyId}]`,
-lists (name, hint, created, last used), mints (the key is shown once) and revokes keys; a revoked key answers 401 at
-once. A PAT (`pk.sk`) is not accepted here: it reaches every project of its user (D8).
+lists (name, hint, created, last used), mints (the key is shown once) and revokes member-owned keys. A revoked key answers
+401 at once. A PAT (`pk.sk`) is not accepted here: it reaches every project of its user (D8).
 
 **A key, a custom template and a snapshot belong to one sandbox provider** (`serviceId`,
 `internal/platform/project/sandbox_location.go`), as sandboxes and functions do. On a site with one sandbox provider
 there is nothing to choose and nothing to see. For a project on several:
 
-- A key starts sandboxes, builds templates and lists on its own provider only. While that provider is `DISABLED`, whatever
+- A key can act only on its own provider, and only within its permissions. While that provider is `DISABLED`, whatever
   adds usage answers `503`, and reads and kills go on. Nothing moves to the other provider.
 - A request that makes a key, a sandbox (native API) or a function has to name the provider (`x-service-id` or
   `?serviceId=`), else it is a `400` with the ids to choose from. A `DISABLED` provider counts as one to choose from;
@@ -1395,6 +1398,8 @@ TAG=<tag>`, prints each reference with its digest); the `sandbox-templates` work
 |---|---|---|
 | `base` | `sandbox-base`: E2B's base image plus user `user` with passwordless sudo | `"user": "user", "workdir": "/home/user"`, 1-2 vCPU / 1 GiB |
 | `code-interpreter-v1` | `sandbox-code-interpreter`: Jupyter and E2B's code-interpreter server on :49999 (Python, JavaScript, Bash kernels) | `"startCmd": "/root/.jupyter/start-up.sh", "startAsRoot": true, "readyCmd": "curl -fsS localhost:49999/health", "user": "user", "workdir": "/home/user"`, 2 vCPU / 2 GiB |
+
+A new sandbox provider from **Managed services** also offers `browser`, `node`, `claude`, `codex`, `gemini`, `opencode` and `amp`, pinned to the digests in `deploy/templates/images.yaml`. An upgrade does not change existing providers' lists. To add missing names, open the sandbox provider in **System → Cloud providers**, choose **Add this release's templates that are missing**, review the **Templates** list and save. This does not replace an existing entry. To undo it, remove only the added lines and save again. Customers choose a built-in template by name when starting a sandbox. Only the two default SDK images above are pulled ahead; the others pull at first start.
 
 The code interpreter's startup uses the provider's phased readiness budget; size its CPU and timeout for the real
 site. Historical SB5 measurements under the former fixed 50 s limit took 37–40 s at 1 vCPU on an idle nested node
@@ -1616,6 +1621,10 @@ The admission policy on the sync's identity came after the drill: `kubectl apply
 refused by the session's permission check and its denials are not measured (the manifest test checks its shape).
 
 ## 7. Custom templates (SB6b)
+
+This section is for a provider already configured with a separate template registry. Managed services does not configure one, and turning on the [container registry](managed-services.md#container-registry) does not enable custom templates. The `proxcloud-sandbox-import` image is built with releases; that does not configure or launch imports on an existing site.
+
+Check **Sandboxes → Templates** in the selected location if an action is unavailable. Builds need the template registry and build storage. Digest imports need the template registry, an import policy, an available worker and protection against deleting images in use. Named snapshots need the build and snapshot storage; they are separate from pause and resume. The UI gives a reason for each action. API clients can read `GET /api/v1/project/{id}/sandbox-templates/capabilities` for the selected provider (`x-service-id`) and check `buildReason`, `importReason` and `snapshotCaptureReason` when present. These settings checks are not proof that a build will pass its quota and runtime checks.
 
 Tenants build their own templates with the stock E2B SDKs and CLI (`Template()` with `from_image`, `from_dockerfile`,
 `from_template`, `copy`, `run_cmd`, … then `Template.build`). A template belongs to one project: listing, starting from

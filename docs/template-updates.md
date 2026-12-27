@@ -30,7 +30,9 @@ Code: [`internal/templateupdates`](../internal/templateupdates), admin routes in
 Managed services use a short-lived anonymous pull token for each public package. The portal never
 lists GitHub Packages through the REST API anonymously. Without an integration it offers images only from the current
 verified catalog, including a verified last-good copy (§2a). Without one, refresh the catalog or
-configure the integration. A saved integration keeps its existing behavior, even if the token fails.
+configure the integration. Before queuing an install or upgrade without a token, Managed services checks the target
+release's pinned digests for images that still need importing. A saved integration keeps its existing behavior; a failing
+token does not trigger anonymous access.
 
 The catalog keeps up to five versions per image line. If a release pins a built-in image version
 outside that list (**409 `catalog_image_missing`**), save a classic GitHub token with `read:packages`
@@ -1017,7 +1019,7 @@ Code: [`nvidia.go`](../internal/templateupdates/nvidia.go) (the job), [`nvidia_r
 Packer runs for the same slugs, compiled into the API.
 
 **An existing site that updates and does nothing** gets nothing: no job runs, no image is made, plain images, node groups and servers
-stay as they are. The table `templateNvidia` is created empty.
+stay as they are. The table `templateNvidia` is created empty. If you already use `ubuntu-2604-nvidia` or `ubuntu-2404-nvidia` for a custom image, those slugs now refuse pre-Turing cards. They also refuse GeForce cards unless the operator allows GeForce. Use another slug for an image that should not follow these rules. Before rolling back to a portal that does not enforce them, [withdraw the images on affected sites](../images/README.md#taking-a-driver-image-out-of-the-catalog).
 
 ### What it needs
 

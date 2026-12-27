@@ -166,17 +166,21 @@ mint another: `POST /user/api-keys` needs a signed-in session, so a token cannot
 ## Project tokens
 
 For a script that needs just one project, [make a project token](api.md#project-tokens) instead of a personal token.
-Send it as `Authorization: Bearer pct_…`. The API shows the secret once. A token always expires. Revocation takes effect
-on the next request, including a tool call. It does not cancel work already in progress.
+Sign in, choose the project, then open **Organization → Members → Access tokens → New access token**. Choose the least access below and an expiry. The token is shown once; save it in a secret store. Send it as `Authorization: Bearer pct_…` to the API or `/mcp`. Give the MCP tool the project ID: the token cannot list projects. Seeing a tool in the list does not mean it can run it.
+
+To rotate, create a replacement, switch the job to it, check **Last used** after a successful request and revoke the old token from the same page. Revocation takes effect on the next request, not work already in progress. Rotate credentials such as S3 keys and kubeconfigs separately if needed.
 
 For a person's token, `rbac.Decide` intersects the maker's **current** rights with
 one project and one level. The organization's sign-in rules apply as for a personal token. Removing the person from the
 organization and inviting them back does not revive the old token: the new membership has a different ID.
 
 A [service account](api.md#project-service-accounts) belongs to the project, not to its maker. It cannot sign in.
-Its tokens use the account's own level, limited by each token. They keep working when the maker leaves or the
-organization requires SSO. The audit actor is `SERVICE_ACCOUNT` and `credential` is the token ID, never its secret.
-Moving a project disables its accounts (`disabledReason: project_moved`) and revokes their tokens. Deleting a project removes both.
+Use **Organization → Members → Service accounts** to manage accounts and their expiring project access tokens.
+The project API can also issue registry logins and sandbox API keys owned by the account. These credentials keep
+working when the person who issued them leaves or the organization requires SSO. Project access tokens use the
+account's level, limited by the token. The audit actor is `SERVICE_ACCOUNT` and `credential` is the token ID, never its secret.
+Disabling an account revokes its credentials. Moving a project also disables its accounts (`disabledReason: project_moved`)
+and revokes their credentials. Deleting a project removes both.
 When either operation affects credentials, a `PROJECT_CREDENTIALS` event records the actor and counts in the same transaction.
 
 Managing these accounts needs `iam:manage`. Organization owners and admins and project owners hold it.
@@ -184,7 +188,7 @@ A custom role needs `iam:manage`, `iam:*` or `*`; `project:*` is not enough. SSO
 
 | Level | What it can do in that project |
 |---|---|
-| `read` | Read cloud resources, including `POST /api/v1/project/{id}/resource`. No credentials or action calls, even when an action lists data. |
+| `read` | Read cloud resources, including `POST /api/v1/project/{id}/resource`. No credentials or action calls, even those that only list data. `list_flavors` and `list_public_images` need at least `manage`. |
 | `manage` | Also change resources and call actions. This includes sensitive operations such as getting a cluster's kubeconfig. |
 | `full` | Also use `project:cloud_resource:api_access`, for example to read S3 credentials or connect a DNS zone. |
 
@@ -196,7 +200,9 @@ settings for providers outside the project. Credentials used directly with anoth
 `pkg/auth/projecttoken.go` matches the route before passing the request to any handler. The project policy checks the
 operation's permission again, including when a single route handles several actions. `access_tokens` holds the SHA-256
 of the complete bearer, not a `client_api_keys` row. A server from before project tokens knows neither the `pct_` form
-nor its table and refuses it rather than granting the rights of a personal token.
+nor its table and refuses it rather than granting the rights of a personal token. Wait for all API replicas to upgrade before switching jobs. Before rolling back, stop those jobs or give them a credential the older version supports. Personal tokens keep their rights and expiry dates.
+
+The operator controls the maximum expiry for **new** tokens with `PROXCLOUD_PROJECT_TOKEN_MAX_DAYS` (0–365, default 365). If an API caller omits expiry, it is 90 days or that maximum, whichever is shorter. Set `0` to stop creation without revoking existing tokens. Customers can still list and revoke their tokens.
 
 ## Sign-in methods on the account page
 
@@ -216,33 +222,33 @@ only shows the methods: removing one is not offered yet.
 ## Sandbox API keys (E2B)
 
 The E2B-compatible API under `/e2b/` (see [e2b-compat.md](e2b-compat.md)) is outside
-`Enforce` (public prefix) and authenticates with a project's sandbox API key: `e2b_` +
-random, minted in the customer console (Sandboxes → API keys) and sent as `X-API-Key`
-or `Authorization: Bearer <key>` (`internal/platform/project/e2b.go`, `e2bAuth`). The
-`sandbox_api_keys` table keeps only its SHA-256. The key acts in its project only, on one
-sandbox provider of it ([managed-sandbox.md](managed-sandbox.md#51-keys)), and
-its creator must still hold cloud-resource rights there on every call: removing the
-member stops their keys.
+`Enforce` (public prefix) and takes a sandbox API key in `X-API-Key` or `Authorization: Bearer <key>`
+(`internal/platform/project/e2b.go`, `e2bAuth`). The `sandbox_api_keys` table keeps only its SHA-256.
+A key works in one project and on one [sandbox provider](managed-sandbox.md#51-keys). Keys made under
+**Sandboxes → API keys** act for the member who made them and stop when that member loses cloud-resource management
+rights. Keys issued to a [service account](api.md#project-service-accounts) use that account's level instead. An account
+with `read` can list sandboxes but cannot start or change them or get credentials for running commands.
 
 ## Container registry logins
 
 The registry asks for a pass on every pull and push. The portal is its token service
 (`internal/platform/project/registry_tokens.go`, `GET /api/v1/internal/registry/token`, a public path): the client sends
 its login in the Basic header, and the login is the only proof, whoever passes it on. A registry exists where the operator
-has switched it on ([managed-services.md](managed-services.md#container-registry)). There are four logins; nothing makes the
-third one below yet:
+has switched it on ([managed-services.md](managed-services.md#container-registry)). The build-attempt login is not in use yet:
 
 | Login | Who | May |
 |---|---|---|
-| A `pcr_` token as the password, any user name | Made by a member (`POST /api/v1/project/{id}/registry/tokens`) | Pull in its project, and push when it was made with `push` |
-| The same, written by the portal into a Secret of a customer's cluster (`POST /api/v1/project/{id}/registry/cluster-access`, `registry_cluster.go`) | The nodes of that cluster | Pull in its project, as long as the project has the cluster. It hangs on no member. Whoever may read Secrets in the namespace has it |
+| A `pcr_` token as the password, any user name | Made by a member (`POST /api/v1/project/{id}/registry/tokens`) | Pull in its project, and push when it was made with `push`. New tokens are bound to the registry selected at issue; older tokens without a registry ID still work on registries attached to the project |
+| A `pcr_` token owned by a [service account](api.md#project-service-accounts) | A job, not the member who issued it | Pull from the selected registry; pushing requires `push` and an account with `manage` or `full` |
+| The same token format, written by the portal into a Secret of a customer's cluster (`POST /api/v1/project/{id}/registry/cluster-access`, `registry_cluster.go`) | The nodes of that cluster | Pull in its project, as long as the project has the cluster. It hangs on no member. Whoever may read Secrets in the namespace has it |
 | The same, made by the platform for one build attempt (`IssueRegistryToken`) | A function's build (nothing asks for one yet) | Pull and push one repository. The pass names the one tag its image is meant for; the registry does not hold that by itself. It ends with the attempt |
 | User `fn.<function id>`, a password derived from the provider's pull key (`secret.pullKey`) | The machines that start a function of an image of its project's registry (a pull Secret of that function, [managed-functions.md](managed-functions.md#images-of-the-projects-own-registry)) | Pull in its project, as long as the function's record exists |
 
 A member's token acts as that member: for every pass the member must still have `project:cloud_resource:api_access` in
 the project, as when the token was made. The [guard of organization SSO](#per-organization-sso-guard) judges it as an API token of that
 member (`GuardToken`): where the organization requires SSO of him the pass is refused with `sso_required`, and the token is deleted with his API
-tokens, in the transaction that turns the rule on. The other three logins act as nobody and go on. Nothing counts the attempts. The logins
+tokens, in the transaction that turns the rule on. Other logins do not use member sign-in rules. Disabling or deleting a service
+account revokes its login; a registry pass already issued can last up to five minutes. Nothing counts the attempts. The logins
 hold at least 160 bits, one of the wrong shape is refused before anything is read, and one address often stands for many innocent
 clients.
 
@@ -250,7 +256,7 @@ The pass is a JWT signed with the provider's Ed25519 key (`secret.signingKey`, `
 issuer and the registry's host as its audience, and holds for 5 minutes from the moment the login is read, or until its
 login ends if that is sooner. So **a revoked token or a lost right still counts for up to 5 minutes**, and a transfer
 that has begun is not cut. `iat` is a minute in the past, because the registry refuses a pass from its future and its clock is another one. Besides `access`,
-which the registry reads, the claim `proxcloud` holds `project`, `kind` (`user`, `cluster`, `build`, `function`),
+which the registry reads, the claim `proxcloud` holds `project`, `kind` (`user`, `service_account`, `cluster`, `build`, `function`),
 `quotaBytes` (what the project may store) and, for a build, `tag`.
 
 The portal signs passes of the kind `portal` for itself (`registry.go` in the same package): to list the repositories, to

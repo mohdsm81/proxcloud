@@ -120,7 +120,7 @@ Use separate S3, website and registry hosts and a separate domain for sandboxes 
 Keep the platform network, tenant pool, public addresses and service ranges (including ingress and load balancers) separate from those of every other location.
 If you renamed the Proxmox provider on an older split site, check its subnet by hand: without `installerNetwork` the portal may not recognize the site.
 Do not copy another cluster's failover address into the inventory: the installer can mistake it for a match on a retry.
-After shrinking a pool, check for addresses that servers still hold outside it: the save checks only the current pool.
+After shrinking a pool, check for addresses that servers still hold outside it: the save checks only the current pool. A new conflict returns `409 location_conflict` and names the other location. Unchanged conflicts do not block an upgrade. On an older split site, rerun [stage 60](install.md#proxmox-endpoints-and-cluster-ca-stage-60) to record its subnet before adding a second installation.
 
 The split installer records the platform network on the Proxmox provider, not an installation record.
 On older sites without `installerNetwork`, the page looks for a linked Kubernetes, database or sandbox provider with the name the installer gave it.
@@ -2652,7 +2652,7 @@ renders the cert-manager objects per mode, and the run reconciles the rest):
   namespace (deleted when leaving acme mode). The ACME account's contact email is required (`tls.acmeEmail`).
   `acme-http` is not offered: the gateway address is a private pool address, the chart has no port 80 listener and a
   LAN site has no public route. Use DNS-01 for a private address.
-- `issuer` (gateway chart 0.5.0 or newer): set `tls.issuerRef` to `{kind: ClusterIssuer, name: site}` or name an
+- `issuer` (on a platform release that pins gateway chart 0.5.0 or newer): set `tls.issuerRef` to `{kind: ClusterIssuer, name: site}` or name an
   `Issuer` in the gateway namespace (`platform-edge`). The chart requests `Certificate s3-gateway` but creates no
   Issuer. The operator manages the issuer, its credentials and any DNS-01 solver or webhook on the platform cluster.
   The portal and every client must trust the new chain. [Trust and switching](managed-object-storage.md#the-gateway-certificate).
@@ -2798,7 +2798,7 @@ when a Remove left that provider disabled: delete it under Cloud providers first
   token stored for the registry (`PUT …/store-acme-token` with `use: "registry"`), else the one of the S3 gateway. A token of
   the registry's own can be replaced, not taken away again. A token is stored for an installation that is saved. So on a first install leave the
   registry off and save, store the token, then switch the registry on and save again.
-- **With `issuer`** (registry chart 0.2.0 or newer) set `tls.issuerRef` to `{kind: ClusterIssuer, name: site}` or name
+- **With `issuer`** (on a platform release that pins registry chart 0.2.0 or newer) set `tls.issuerRef` to `{kind: ClusterIssuer, name: site}` or name
   an `Issuer` in `registry`. Choose an issuer on the platform cluster that issues publicly trusted certificates.
   On the first apply, do not create `registry` yourself: use a ClusterIssuer, or add the Issuer once the run creates
   the namespace. The run can wait for the certificate while you do this. The chart creates only the Certificate, not
@@ -2857,6 +2857,15 @@ when a Remove left that provider disabled: delete it under Cloud providers first
   - A plan that is limited to named providers does not cover a registry that is not registered yet, and then the page says
     that there is no public rate. Make a public plan under **Price plans** (a new one covers every provider), or, once the
     registry is registered, add its provider to `serviceProviders` with `PUT /admin/price-plan/{id}`.
+
+**Tag dates and cleanup.** On a platform release that pins registry chart 0.2.0 or newer, the console shows **Pushed** and
+**Last pulled** when the registry reports activity. It shows when pull history began and labels older tags **First seen**
+when their push date is unknown. Without a recent report, **Created** is the image's date from its config, not the push date.
+The registry can refuse to delete a tag that changed after the portal checked it, even if the same image was pushed again.
+Customers can still delete tags manually. Zot still reclaims space as described above; customers cannot set lifecycle rules,
+and no policy deletes tags automatically.
+
+**Sandbox template images.** The new front code can serve `t/<project>/<template>`, count its bytes in the project's existing registry quota, and report the template portion separately. It refuses overwriting a template tag with a different digest; retrying the same digest does not need extra quota. This is not an alternative to the [separate sandbox registry](managed-sandbox.md#6-the-sandbox-registry-sb6a) on this release's installations. The token service reserves `t/`, does not issue template logins to workers, and ordinary registry logins cannot push there. Keep custom templates on their existing registry; there is no upgrade switch or data move to undo.
 
 The Check has these rows while the settings ask for a registry. Only the first three can fail, and only before it is built.
 The `spec` row can also fail later: a missing Cloudflare token in Cloudflare mode, a missing or expired certificate
@@ -3708,8 +3717,11 @@ customers have there is yours:
 
 - The provider keeps its status, its resources and their bills, and the deletion of a project asks it. The run writes
   `config.platformReplaced` on it and a line in the log (`platform: a provider has another connection than managed services gave it`).
-  From then on no run disables it, ends anything there or takes it over.
+  From then on no run disables it, ends anything there or takes it over. Kubernetes high availability and database settings
+  and disk usage follow your cluster, not the installation that kept the provider.
 - A database provider loses the backup settings of the platform's internal store, which goes with the platform.
+- A kept registry at the same host does not block unrelated settings changes on its former installation. Enabling a registry
+  or changing its host still checks for conflicts.
 - An install that registers the same service stops with `provider_conflict` while your provider has the name it wants: rename yours, then
   apply again.
 - Resources that were still on the platform's own cluster or store when you changed the connection stay at the provider too, until the
@@ -4798,6 +4810,8 @@ lists every difference. The upgrade is allowed when every difference is one of t
 One more row can be in the plan that is not a difference of the two BOMs: `pve-api-rule`, kind
 `site`, when the cluster firewall does not hold the rule for the Proxmox API
 ([step 4](#step-4-review-and-install)). It never refuses an upgrade.
+
+If the `announcers` row cannot read live ArgoCD state, it warns that load balancer addresses may move and interrupt connections. The run waits for a successful read before adding machines that answer for those addresses.
 
 The BOM after 0.10.0 is the first that names another k3s and another Kubernetes: k3s
 `v1.36.6+k3s1` and Kubernetes 1.36.6 with its node image, one minor up from the `v1.35.10+k3s1` and
