@@ -111,6 +111,9 @@ Proxmox providers with no offerings, even if they have no rows. Each entry has i
 `GET /api/v1/init/{projectId}` includes `menu.hiddenServices` when the operator hides services across the site.
 Keep these pages hidden even when they have rows. A service missing from `menu.items` for lack of an offering can
 still have rows at the selected location. Keep its list and details available, without offering Create.
+`menu.retainedRegistryTokens` is true for callers with `project:cloud_resource:api_access` when the project has
+customer tokens without an enabled registry. Unless the registry is hidden, keep token listing and revocation
+available in every location, even before the first image push or after the last registry is detached.
 
 `POST /api/v1/project/{id}/resource?type=SERVER&location={locationId}` filters before paging. Keep the location on each
 page. Only rows known to belong to a different location are left out. Rows without a provider and rows of disabled,
@@ -1477,6 +1480,9 @@ too, and leaves out the logins of the platform's own builds. `DELETE` of an unkn
 operator has switched the registry on ([managed-services.md](managed-services.md#container-registry)) and the project is attached
 to its provider, no token can be made and the token service refuses every login.
 
+When the project has several registries, name one with `x-service-id` or `?serviceId=` on both `POST /registry/tokens`
+and `POST /registry/cluster-access`. Without a choice the request returns `400`. A disabled registry still counts.
+
 Use in cluster: `POST /api/v1/project/{id}/registry/cluster-access` `{clusterId, namespace}`, with
 `project:cloud_resource:manage`, gives one namespace of the project's Kubernetes cluster a pull login. `clusterId` is the `id`
 of the cluster's cloud resource. The portal makes a pull-only token of the kind `cluster` and writes it into the cluster as the
@@ -1486,8 +1492,12 @@ above as `<cluster name> / <namespace>`, with the cluster's external id as `refI
 `namespace`; `DELETE` ends it. Two clusters can have one name: `refId` tells them apart. It hangs on no member and ends with
 the cluster.
 
-- A second call for the namespace puts a new token into the Secret and revokes the old one. Labels and annotations somebody
-  added to the Secret stay. A copy of the Secret in another namespace ends with the old token.
+- Any cluster in the project can pull. Match its `serviceId` to the `id` in `GET /api/v1/project/{id}/service` for its
+  `location`, even if the provider no longer offers new clusters.
+- `x-service-id` chooses the registry. A second call for the same namespace and registry replaces its token and revokes
+  the old one, including in copies of the Secret. Other registry logins, labels and annotations stay in place.
+  With several registries, if the portal cannot tell which registry an older login belongs to, it returns `409` without
+  changing the Secret or tokens. Revoke the old token before trying again.
 - One request per cluster at a time: a second one is refused with `409` while the first runs. Give several namespaces their
   login one after the other.
 - `404`: a cluster that is not the project's, or a project without a container registry. `400`: not the name of a namespace.
