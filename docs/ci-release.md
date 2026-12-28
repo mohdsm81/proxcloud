@@ -2983,8 +2983,9 @@ After the tag, #1526 kept the [second candidate's BOM](#previous-boms) and retur
 BOM pin are unchanged. The release line and its five goldens moved to `0.19.0`. The release pull request joined both
 change logs and moved the app chart, the installer pin and `DEFAULT_VERSION` to `0.19.0` / `v0.19.0`.
 `PortalVersion` stayed `0.19.0-dev` and the catalog serial floor stayed `20261225060900`: on 2026-12-28
-`python3 images/vm_catalog.py floor` printed that serial again. Kamaji stays at 26.12.4-edge by the owner's decision
-of 2026-12-28, with its dated reason in `deploy/platform/upstream-holds.json`.
+`python3 images/vm_catalog.py floor` printed that serial again. `v0.19.0` keeps Kamaji at 26.12.4-edge by the owner's
+decision of 2026-12-28, with its dated reason in `deploy/platform/upstream-holds.json` on `release/v0.19`. `main` pins
+26.12.5-edge and has no hold for Kamaji.
 
 On the second candidate, 13 upgrade runs on test sites started from `0.17.0`, `0.17.1`, `0.18.1` and `0.19.0-rc.1`.
 Of 1,836,205 stored records compared, none was missing and none was changed. From `0.18.1` the platform was ready
@@ -3890,6 +3891,11 @@ After the `v0.19.0` tag, `release/v0.19` keeps 56 previous BOMs. From `0.19.0` o
 with the same pins, `Classify` lists only the release record. The other nine plans are unchanged apart from
 the release name. `0.19.1-dev` is not an upgrade target. `TestUpgradeRollsNoMachine` compared all twelve allowed
 pairs without a machine roll.
+
+`main` (`0.20.0-dev`) keeps the same 56 previous BOMs and pins Kamaji 26.12.5-edge. From `0.19.0` or either candidate
+to a release with `main`'s pins, `Classify` lists the release record and the chart rows `workload/kamaji-crds` and
+`workload/kamaji`. From `0.17.x` and `0.18.x` that pair takes the place of the `kamaji.image.pullPolicy` row. None
+of the twelve allowed pairs replaces a machine.
 
 The final `v0.19.0` keeps 55 previous BOMs (#1526). Eleven allow a direct upgrade. From `0.19.0-rc.1` or
 `0.19.0-rc.2` to `0.19.0`, `Classify` lists only the release record. There is no seed step or machine replacement.
@@ -5051,12 +5057,10 @@ cert-manager v1.21.4, cilium 1.19.12, proxmox-csi-plugin 0.5.17, cloudnative-pg
 kamaji-crds 26.12.4-edge. The BOM pins all of them but plugin-barman-cloud, which
 stays at 0.8.1, so the manifest is ahead of the BOM for that chart; `bom_verify.py` printed `all pins match`, anonymously, on 2026-12-22.
 
-The manifest names four versions not yet published by a mirror tag: `argo-cd` 10.20.14 (Argo CD v3.6.7),
-`proxmox-csi-plugin` 0.5.19 (the driver of 0.5.17 with newer helper images), and `kamaji` and `kamaji-crds`
-26.12.5-edge. The BOM keeps the Kamaji pair at 26.12.4-edge until a follow-up pins the published digests.
-It keeps `argo-cd` at 10.14.0 and `proxmox-csi-plugin` at 0.5.17 until the new versions are published, and
-Argo CD also until an upgrade can move it (`thirdPartyMoves`). Argo CD, the CSI plugin and Kamaji have dated
-holds in `upstream-holds.json`.
+The tag `charts-mirror-v6` (2026-12-28) published `argo-cd` 10.20.14 (Argo CD v3.6.7), `proxmox-csi-plugin` 0.5.19
+(the driver of 0.5.17 with newer helper images), and `kamaji` and `kamaji-crds` 26.12.5-edge. The BOM pins the Kamaji
+pair. It keeps `argo-cd` at 10.14.0 until an upgrade can move it (`thirdPartyMoves`), and `proxmox-csi-plugin` at
+0.5.17. Both have dated holds in `upstream-holds.json`.
 
 The old version stays published. The script only pulls and pushes, the
 workflow has no step that deletes a package version, and a version that
