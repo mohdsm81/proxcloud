@@ -336,7 +336,12 @@ sync will not narrow existing rules: follow the isolation check before removing 
 `false`: new projects come to it when the operator turns the policy on or attaches
 them.
 
-**Existing servers.** On a site with several Proxmox providers, an old backup without a provider stamp is available for a server only when its archived VM UUID matches the server. If an expected archive is missing, check the API log; the same VM number on two clusters is not proof. For SSH key names that exist on several providers, the local key wins. Without a local key, saving updates matching copies together or returns `409` with both fingerprints if they differ. Before retrying a create, keep the same provider and body with the same [idempotency key](api.md#creating-a-resource-once-idempotency-key).
+**Existing servers.** On a site with several Proxmox providers, an old backup without a provider stamp needs a
+matching VM UUID. If a failed restore cleared the server's UUID, the portal still offers the exact backup it verified
+before that restore. If an expected archive is missing, check the API log; the same VM number on two clusters is not
+proof. For SSH key names that exist on several providers, the local key wins. Without a local key, saving updates
+matching copies together or returns `409` with both fingerprints if they differ. Before retrying a create, keep the
+same provider and body with the same [idempotency key](api.md#creating-a-resource-once-idempotency-key).
 
 **A file server and two clusters of one range.** The portal writes every subnet of a
 project to every file server of the project. If two clusters cut tenant networks
@@ -467,9 +472,11 @@ Use **System → Migration** to copy disks to a Proxmox provider that is already
 1. Put the disks on an active Proxmox store that accepts `import` files and that the destination node can read. Use 1–16 distinct raw, qcow2 or vmdk files with no backing file, up to 200 GiB each of virtual size. **ESXi import sources are beta and have not been tested with a real ESXi host.** The [connect script](proxmox-permissions.md#esxi-import-sources) registers a read-only source in Proxmox. The portal's copy job does not accept an ESXi store directly; provide exported disk files on an import store instead.
 2. Optional: put the [repair CD](../images/migrate/CONTRACT.md) on the provider's ISO store and set **Connection → Proxmox resources → Migration repair CD** to the CD file name (`toolISO`) and its SHA-256 (`toolISOSHA256`). The copy boots the CD without a network card to repair the Linux boot and network settings, then removes it and stops the VM. Use a clean Linux guest with one network card and the boot disk first. Windows repair is not supported. Remove the settings (save `{}`) to skip repair on new copies; existing copies keep their settings. See the [API guide](api.md#operator-disk-migrations) if the ISO listing does not return the digest.
 3. Choose **New copy**. Select an enabled provider and an active project attached to it, the target node and disk store, and the source firmware (BIOS or UEFI). List disk volume IDs in boot order. For repair, supply a free static IPv4 address, prefix and gateway for the intended network. Start the copy. It holds server and disk quota but does not bill the project. It leaves the VM stopped in `proxcloud-migration`, not in the project pool.
-4. When the copy is `ready`, choose **Go live**. Give it an unused name, an active CPU flavor and one private network with a static IPv4 pool and no DHCP on this provider. The repaired address must still be free and match that subnet. Without repair, configure the address the portal assigns in the guest. Clear **Start server** to hand it over stopped. There is no charge until handover is confirmed. Billing then uses the time the server and disk records were created. Migration does not attach a public card; plan separately for public access.
+4. When the copy is `ready`, choose **Go live**. Give it an unused name, an active CPU flavor and one private network with a static IPv4 pool and no DHCP on this provider. The repaired address must still be free and match that subnet. Without repair, configure the address the portal assigns in the guest. Clear **Start server** to hand it over stopped. Server and disk charges start when the portal confirms handover. Time in staging is free. Migration does not attach a public card; plan separately for public access.
 
-Before handover, **Cancel** removes the staged copy, not the source. Wait for `cancelled` before reusing quota. **Retry** starts from the original files after a failure before `ready`; for changed files, a new address or a different CD, cancel and make a fresh copy. In `attention` or after an uncertain start, check the Proxmox task and both pools. Keep the source off: the staged VM may be running. Finish or cancel open copies before a downgrade. After `live` there is no migration undo button. Stop and verify the new server is off before returning to the source, and recover any writes made after the move separately.
+Before **Go live**, **Cancel** removes the staged copy, not the source. Wait for `cancelled` before reusing quota. **Retry** starts from the original files after a failure before `ready`; for changed files, a new address or a different CD, cancel and make a fresh copy. In `attention` or after an uncertain start, check the Proxmox task and both pools. Keep the source off: the staged VM may be running.
+
+Before a downgrade, finish or cancel all open copies. If the pool move was refused, restore project and provider access and check pool permissions. Open the copy, choose **Retry** and wait for `live`. This retries only the handover, not the copy or start. You cannot cancel a handover or retry a VM identity conflict. After `live` there is no migration undo button. Stop and verify the new server is off before returning to the source, and recover any writes made after the move separately.
 
 See the [console instructions](../web/admin/src/docs/content/platform-admin/cloud/migration.md) and [API details](api.md#operator-disk-migrations).
 
@@ -930,9 +937,11 @@ running, a lock timeout ("got timeout"), or an error mapped by `pveVolumeErr`.
   (`proxcloud project=<id> service=<id> server=<name>`), and every action lists the store and goes on only with an
   archive carrying this project's stamp and not another provider's, so a volid from elsewhere is 404. With one Proxmox
   provider, archives from before v0.17.1 still count as its own. With several, the portal lists, restores or deletes
-  such an archive for a server only if their machine UUIDs match; if either UUID is unreadable, the log names the
-  archive. Deleting the whole project still removes its archives across all clusters. Give each cluster a store, or a
-  Proxmox Backup Server namespace, of its own. A cluster that is removed and added again is a new provider: the
+  such an archive for a server if their machine UUIDs match. If a failed restore clears the server's UUID, the portal
+  still offers the exact archive verified before that restore. Other older backups stay hidden. If either UUID is
+  unreadable and no saved check applies, the log names the archive. Deleting the whole project still removes its archives
+  across all clusters. Give each cluster a store, or a Proxmox Backup Server namespace, of its own. A cluster that is
+  removed and added again is a new provider: the
   portal neither lists nor deletes the archives that name the old one. At most 7
   per server; 409 when the store lacks room for the server's provisioned disks plus `storageHeadroomPct`. Restore runs
   in place: PVE destroys the VM's disks and rebuilds them and the config from the archive, and a running server comes

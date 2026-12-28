@@ -94,8 +94,8 @@ resource permissions it grants. Under `/{accountId}`:
 | Method and suffix | Result in `data` |
 |---|---|
 | `GET /registry/tokens` | List the account's registry tokens without secrets. |
-| `POST /registry/tokens` | Issue `{name, push, expiresAt?}` as for a [member's registry token](#container-registry-tokens). A `read` account can pull only; pushing requires `manage` or `full`. |
-| `DELETE /registry/tokens/{tokenId}` | Revoke a registry login by ID. |
+| `POST /registry/tokens` | Issue `{name, push, expiresAt?}` as for a [member's registry token](#container-registry-tokens), including the registry choice. A `read` account can pull only; pushing requires `manage` or `full`. |
+| `DELETE /registry/tokens/{tokenId}` | Revoke a registry login by ID. With several registries, send `x-service-id`, `?serviceId=` or `?location=`. |
 | `GET /sandbox-api-keys` | List the account's sandbox API keys without secrets. |
 | `POST /sandbox-api-keys` | Issue a key with an optional `name`. The project must have a sandbox provider. Use the key as `E2B_API_KEY`. A `read` account can list sandboxes but cannot start or change them, or get credentials for running commands or uploading template files. |
 | `DELETE /sandbox-api-keys/{keyId}` | Revoke a sandbox API key by ID. |
@@ -130,10 +130,10 @@ With the ISO set, include `network` in the POST body. Supply a free IPv4 `addres
 
 Between `copying` and `ready`, `repairing` boots only the CD with no network card. `repair.inspection` shows the system and network cards. Repair requires Linux, a clean file system, the first disk as boot disk and one card. Windows is not supported. The CD sets the disk driver and network, disables cloud-init and reports `repair.agent`: `installed`, `firstBoot` (needs the guest's package sources) or `absent`. The worker shuts down the VM and checks that all repair settings and the CD are gone before `ready`. The copied system does not boot during repair.
 
-The worker allows five minutes for the CD to start, 40 minutes each for inspection and repair, and five minutes for shutdown and cleanup. A timeout, invalid answer or uncertain result leads to `attention`. Retry always takes a fresh copy.
+The worker allows five minutes for the CD to start, 40 minutes each for inspection and repair, and five minutes for shutdown and cleanup. A timeout, invalid answer or uncertain result leads to `attention`. Retrying a failed repair takes a fresh copy.
 
 `POST /api/v1/admin/migrations/{id}/cancel` takes `{"revision": 5}` with the current revision. `cancelling` waits for the task to end before removing the verified copy. `cancelled` releases the hold. Source files stay in place.
-`POST /api/v1/admin/migrations/{id}/retry` takes the same body. It removes a failed copy that never reached `ready` and starts again. A disabled provider still allows cleanup, but must be enabled to start another copy. A stale revision or unavailable action returns 409.
+`POST /api/v1/admin/migrations/{id}/retry` takes the same body. Before `ready`, it removes the failed copy and starts again. After `ready`, it can only retry a refused pool move (see below). A disabled provider still allows cleanup, but must be enabled to start another copy. A stale revision or unavailable action returns 409.
 
 `POST /api/v1/admin/migrations/go-live` accepts 1–32 ready copies. For example:
 
@@ -151,9 +151,12 @@ Results in `data` follow request order. Each has `id`, `status` and either `migr
 
 In `going-live`, the worker starts the VM once while it is still in staging. Set `start` to `false` to skip this step. A refused start returns to `ready`: retry with the same settings or cancel. If the start is unconfirmed and the VM is off, it stays in staging in `attention`. A delayed request could still start it. If the start completed and the guest has shut down, the worker hands it over stopped.
 
-The worker records the server and disks before moving the VM. They count toward quota immediately. Billing waits for confirmed ownership and runs from the time those rows were created. After an interrupted move, the worker or the first project action checks both pools and the VM UUID before confirming ownership. The worker never repeats the start. At `live`, use `serverId` to manage the server in the project.
+The worker records the server and disks before moving the VM. They count toward quota immediately. Server and disk charges start at confirmed handover, not when the rows were created. After an interrupted move, the worker or the first project action checks both pools and the VM UUID before confirming ownership. The worker never repeats the start. At `live`, use `serverId` to manage the server in the project.
 
-If Proxmox does not answer during handover, the worker waits and checks again. A conflict in pool membership, VM identity or staged configuration puts the job in `attention`. So does a disabled project or a refused move that leaves the VM in staging. The VM may be running. Its address and quota stay reserved, but there is no charge. Check the VM and both pools before intervening.
+If Proxmox does not answer during handover, the worker waits and checks again. The VM may be running. Keep the original off. The address and quota stay reserved, but there is no charge while waiting.
+
+- If the pool move was refused (`attention` with `handoverRefused: true`), check the project's status, its provider attachment and the provider's pool permissions. Restore access, then POST the current `revision` to `/api/v1/admin/migrations/{id}/retry`. The worker returns to `going-live` and checks both pools and the VM again. It only finishes the handover. It never copies disks or starts the VM again. You cannot cancel at this point.
+- A conflict in pool membership, VM identity or staged configuration puts the job in `attention` without Retry. Check the VM and both pools in Proxmox. Do not start a second copy or downgrade with the handover unresolved.
 
 In `attention`, read `reason`. A missing task ID after dispatch blocks another copy and removal. Check the task and VM in Proxmox. A changed identity or disk also stops removal.
 After seven days in `attention`, cleanup cancels only unfinished copies with no unresolved task. A copy that reached `ready` never expires. Finish or cancel open migrations before deleting the project or downgrading.
@@ -356,8 +359,8 @@ Use the same project permission, location headers and `Idempotency-Key` as for a
 - Send 1 to 16 self-contained files. Each file and its virtual disk must fit 200 GiB. An optional `checksum` is a SHA-256 or SHA-512 hex digest. The provider accepts one upload at a time. Allow one hour per transfer and 20 hours for the import. Once handover has begun, the worker must resolve it even after a timeout.
 - Give either a public HTTP or HTTPS `url` or `uploadBytes` per disk. Links are encrypted and fetched by the job under the image import address rules. Use links that remain valid through uploads and queue time.
 - The `202` response gives the server row in `BUILD`. For each upload, send the raw file with its exact `Content-Length` to `POST /api/v1/project/{id}/cloud/{resourceId}/upload-server-disk/{slot}`. Use the returned row `id` and zero-based disk index (`1` for the second disk above). Send one at a time. A repeat cannot replace a completed disk. If a `409` has `errors.details.reason` set to `upload_busy`, wait and retry just that disk on the same server. The console does this while the page stays open.
-- Repair sets a private address and disables cloud-init. Use the original guest login and a load balancer for incoming public traffic. Unless `start` is `false`, the server starts after repair. Leave it stopped if the original still runs. After a confirmed repair or start failure, the job removes the staged copy and releases its address and quota. Delete the `ERROR` row and create a new server. If the start result is unknown, the job waits for confirmation. It does not delete the server or start it a second time.
-- The project holds CPU, memory and server quota while waiting. Disk quota uses the virtual sizes checked before copying. Normal server and volume charges begin at handover, including for a server handed over stopped under the plan's stopped-server rules.
+- Repair sets a private address and disables cloud-init. Use the original guest login and a load balancer for incoming public traffic. Unless `start` is `false`, the server starts after repair. Leave it stopped if the original still runs. After a confirmed repair or start failure, the job removes the staged copy and releases its address and quota. Delete the `ERROR` row and create a new server. If the start result is unknown, the job waits for confirmation. It does not delete the server or start it a second time. If the pool move is refused, the worker retries it automatically once access is restored.
+- The project holds CPU, memory and server quota while waiting. Disk quota uses the virtual sizes checked before copying. Normal server and volume charges begin at confirmed handover, including for a server handed over stopped under the plan's stopped-server rules.
 
 ### The image with the NVIDIA driver and the server's card
 
@@ -1635,8 +1638,12 @@ too, and leaves out the logins of the platform's own builds. `DELETE` of an unkn
 operator has switched the registry on ([managed-services.md](managed-services.md#container-registry)) and the project is attached
 to its provider, no token can be made and the token service refuses every login.
 
-When the project has several registries, name one with `x-service-id` or `?serviceId=` on both `POST /registry/tokens`
-and `POST /registry/cluster-access`. Without a choice the request returns `400`. A disabled registry still counts.
+When the project has several registries, writes must name one with `x-service-id` or `?serviceId=`, or send
+`?location=` to select a location. Without a choice the request returns `400`. A disabled registry still counts.
+For `POST /registry/tokens` and `POST /registry/cluster-access`, a location must select exactly one registry;
+if more than one matches, name the registry. For `DELETE /registry/tokens/{tokenId}`, the token ID still
+selects the login. To revoke a token from a detached registry, name that registry by ID. The same rules apply to
+service account registry tokens.
 
 Use in cluster: `POST /api/v1/project/{id}/registry/cluster-access` `{clusterId, namespace}`, with
 `project:cloud_resource:manage`, gives one namespace of the project's Kubernetes cluster a pull login. `clusterId` is the `id`
@@ -1673,7 +1680,7 @@ is attached to none, and answers `503` while the registry does not answer (`GET 
 | `GET /registry` | `project:cloud_resource:read` | `{host, prefix, state, usedBytes, measuredAt?, quotaGiB, functions}`. `functions`: the project's functions can run its images. An image is `<host>/<prefix>/<repository>:<tag>`. `state` is `READY` or `UNAVAILABLE`, asked at each call. `usedBytes` is the last measurement, at most about 10 minutes old while the registry answers and the job scheduler runs. Without `measuredAt` the portal has no count yet and `0` is no figure: the project has stored nothing, the first count after its first push is still to come, the job could not read the registry, or the scheduler is off. The quota holds all the same, as the registry counts for itself |
 | `GET /registry/repositories?after=&limit=` | the same | The names without the prefix, sorted; `limit` 50, 200 at most. `paging.nextMarker` is the `after` of the next page and `paging.total` counts all |
 | `GET /registry/tags?repository=` | the same | Every tag of one repository: `{name, digest, sizeBytes, createdAt, usedBy?, pushedAt?, firstSeen?, lastPulledAt?, pullsSince?}`. `sizeBytes` adds up the configuration and layers of every platform, a shared layer once; `createdAt` is the date in the image, not that of the push. Either is `null` when the image does not say. `usedBy` names the project's functions that need the image |
-| `DELETE /registry/tags?repository=&tag=` | `project:cloud_resource:manage` | `{imageDeleted, cleanupPending}`, below. Deletes the tag, and the image with everything inside it when no other tag names it. `409` with the name of a function that needs the image (`usedBy`), also when another tag names it too. `403` for what the platform writes: `functions/` and tags that begin with `proxcloud-`. `404` for a repository or a tag that is not there |
+| `DELETE /registry/tags?repository=&tag=` | `project:cloud_resource:manage` | `{imageDeleted, cleanupPending}`, below. Deletes the tag, and the image with everything inside it when no other tag names it. `400` if several registries match or if several are attached and neither `x-service-id` (or `?serviceId=`) nor `?location=` is given. Disabled registries count. `409` with the name of a function that needs the image (`usedBy`), also when another tag names it too. `403` for what the platform writes: `functions/` and tags that begin with `proxcloud-`. `404` for a repository or a tag that is not there |
 
 The usage job checks for activity every five minutes. Refresh the registry page to see updates. Dates use the database clock at collection, not the date inside the image.
 
