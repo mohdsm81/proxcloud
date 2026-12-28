@@ -2959,18 +2959,19 @@ None was missing or changed. Debian and Ubuntu disk repairs passed.
 
 After the tag, #1518 kept the [first candidate's BOM](#previous-boms) and returned `release/v0.19` to `0.19.0-dev`.
 
-`v0.19.0-rc.2` is the second candidate. The [release notes](releases/v0.19.0-rc.2.md) and the `## [0.19.0-rc.2]`
+`v0.19.0-rc.2` was tagged at `68c97cf8d` on `release/v0.19`. The [release notes](releases/v0.19.0-rc.2.md) and the `## [0.19.0-rc.2]`
 section of `CHANGELOG.md` cover migration handover (#1514), billing (#1515), registry writes and older backups
-(#1516) and the seed ISO check (#1517). The fragments stay for the final. The BOM and five render goldens move
-to `0.19.0-rc.2`. No pins or `upgradeFrom` lists change. `PortalVersion` stays at `0.19.0-dev`. The app chart,
+(#1516) and the seed ISO check (#1517). The fragments stay for the final. The release commit moved the BOM and five render goldens
+to `0.19.0-rc.2`. No pins or `upgradeFrom` lists changed. `PortalVersion` stayed at `0.19.0-dev`. The app chart,
 installer pin and `DEFAULT_VERSION` stay on `v0.18.1`. On 2026-12-28 `python3 images/vm_catalog.py floor` verified
 the public catalog v1 at `20261225060900`, already the compiled floor.
 
 Going live and the bill from handover (#1514) also ran on a live Proxmox site: 24 of 24 points passed, with the
 portal API killed at every stage. The other three fixes had run only in automated tests at preparation time.
-The [push checks, upstream comparison, hand-started nightly run and test on CI's images](#before-every-tag-candidate-final-or-patch)
-of the rc.2 commit still have to pass. After the tag, a separate pull request must keep
-`deploy/platform/previous/0.19.0-rc.2.yaml` and return the branch BOM to `0.19.0-dev`.
+Before the tag the nightly run of `68c97cf8d` passed, and six upgrades from `0.17.x` under load on CI's images of that
+commit, three with power cuts, kept all 948,703 acknowledged records. An upgrade from `0.18.1` ended after the tag: the
+platform was ready in 6 minutes, and none of its 130,099 records was missing or changed.
+After the tag, `release/v0.19` keeps the [second candidate's BOM](#previous-boms) and returns to `0.19.0-dev`.
 
 Not verified on a lab: anything on the published images of `v0.9.0` or `v0.9.1`, the move
 of a platform from a candidate's BOM to that of `0.9.0`, and any move to that of `0.9.1`.
@@ -3061,7 +3062,7 @@ that no later build carries, so its platform is refused after an upgrade
 been removed yet; when one is, the platforms of that release are refused again,
 so it needs a release note.
 
-The previous BOMs are `0.8.0`, `0.8.1`, `0.8.2`, `0.9.0-rc.1`, `0.9.0-rc.2`, `0.9.0`, `0.9.1`, `0.10.0-rc.1`, `0.10.0`, `0.10.1-rc.1`, `0.10.1-rc.2`, `0.10.1`, `0.10.2-rc.1`, `0.10.2`, `0.11.0-rc.1`, `0.11.0-rc.2`, `0.11.0`, `0.11.1-rc.1`, `0.11.1-rc.2`, `0.11.1-rc.3`, `0.11.1-rc.4`, `0.11.1-rc.5`, `0.11.1`, `0.12.0-rc.1`, `0.12.0-rc.2`, `0.12.0-rc.3`, `0.12.0`, `0.13.0-rc.1`, `0.13.0-rc.2`, `0.13.0`, `0.14.0-rc.1`, `0.14.0`, `0.14.1-rc.1`, `0.14.1`, `0.14.2`, `0.14.3`, `0.15.0-rc.1`, `0.15.0-rc.2`, `0.15.0`, `0.15.1`, `0.15.2-rc.1`, `0.15.2`, `0.15.3-rc.1`, `0.15.3`, `0.16.0-rc.1`, `0.16.0`, `0.16.1`, `0.17.0-rc.1`, `0.17.0`, `0.17.1`, `0.18.0-rc.1`, `0.18.0`, `0.18.1` and `0.19.0-rc.1`. `0.8.0` was added by hand from its tag
+The previous BOMs are `0.8.0`, `0.8.1`, `0.8.2`, `0.9.0-rc.1`, `0.9.0-rc.2`, `0.9.0`, `0.9.1`, `0.10.0-rc.1`, `0.10.0`, `0.10.1-rc.1`, `0.10.1-rc.2`, `0.10.1`, `0.10.2-rc.1`, `0.10.2`, `0.11.0-rc.1`, `0.11.0-rc.2`, `0.11.0`, `0.11.1-rc.1`, `0.11.1-rc.2`, `0.11.1-rc.3`, `0.11.1-rc.4`, `0.11.1-rc.5`, `0.11.1`, `0.12.0-rc.1`, `0.12.0-rc.2`, `0.12.0-rc.3`, `0.12.0`, `0.13.0-rc.1`, `0.13.0-rc.2`, `0.13.0`, `0.14.0-rc.1`, `0.14.0`, `0.14.1-rc.1`, `0.14.1`, `0.14.2`, `0.14.3`, `0.15.0-rc.1`, `0.15.0-rc.2`, `0.15.0`, `0.15.1`, `0.15.2-rc.1`, `0.15.2`, `0.15.3-rc.1`, `0.15.3`, `0.16.0-rc.1`, `0.16.0`, `0.16.1`, `0.17.0-rc.1`, `0.17.0`, `0.17.1`, `0.18.0-rc.1`, `0.18.0`, `0.18.1`, `0.19.0-rc.1` and `0.19.0-rc.2`. `0.8.0` was added by hand from its tag
 (sha256 `8eb874987d3bbaf55f309295ee241ec320c0cf9e0805b3bd1812ef908b6600c6`, the
 value a platform installed by v0.8.0 records). `0.8.1` is the first one the
 procedure above added (sha256
@@ -3677,7 +3678,12 @@ That brought the number of kept BOMs with functions to twenty-six.
 `0.19.0-rc.1` is the BOM of `9dd917a15` on `release/v0.19`, byte for byte. Platforms installed by `v0.19.0-rc.1`
 or upgraded to it record the sha256 `94a108992d2589472344edc8039b55dea897a6c9a502ee84feb0d85e799f2ec0`.
 All eight goldens match the files at the tag. Only the release name differs in the branch BOM and its five changed
-goldens. Both sandbox placements work. Twenty-seven kept BOMs now support functions with placement `shared`.
+goldens. Both sandbox placements work. That brought the number of kept BOMs with functions to twenty-seven.
+
+`0.19.0-rc.2` is the BOM of `68c97cf8d` on `release/v0.19`, byte for byte. Platforms installed by the candidate
+or upgraded to it record the sha256 `5c090d02f43e0cd28124bd6618cda4b62ee1589927cf765e2135f34a53af417f`.
+All eight goldens match the files at the tag. Only the release name differs in the branch BOM and its five changed
+goldens. Both sandbox placements work. Twenty-eight kept BOMs now support functions with placement `shared`.
 
 Not verified: an apply on a platform that `v0.8.1` or `v0.8.2`
 installed, an install by `v0.8.1` or `v0.8.2`, and an apply on a platform that
@@ -3852,6 +3858,10 @@ The candidate `v0.19.0-rc.2` keeps 54 previous BOMs. Ten allow a direct upgrade.
 lists only the release record. There is no seed step or machine replacement. The other nine plans are the same
 as for the first candidate apart from the release name. Confirm with `upgrade <name> to 0.19.0-rc.2`.
 `TestUpgradeRollsNoMachine` compared all ten allowed pairs. None replaced a machine.
+
+After the `v0.19.0-rc.2` tag, `release/v0.19` keeps 55 previous BOMs. From either `0.19.0` candidate to a release
+with the same pins, `Classify` lists only the release record. The other nine plans are unchanged apart from
+the release name. `0.19.0-dev` is not an upgrade target.
 
 The candidate `v0.19.0-rc.1` keeps 53 previous BOMs, through `0.18.1`. Nine allow a direct upgrade: the releases
 of `0.16`, `0.17` and `0.18`, including their candidates. The other 44 must reach `0.16.0` or `0.16.1` first.
