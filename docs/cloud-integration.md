@@ -1200,6 +1200,13 @@ slot per provider for every write under `/cluster/firewall/`, whichever part of
 the product sends it, and sends a write again (three tries, a second apart) when
 Proxmox answers with that timeout, since nothing was written; after the last try
 the caller gets `pve.ErrFirewallBusy`, a `409` "try again" for a tenant. The
+provider's own lock across API replicas (`pve.Service.fwLocked`) answers
+`pve.ErrFirewallLockBusy` when it stays taken, before the change it guards
+starts. The API adds `Retry-After` to either answer only where the code shows
+that nothing was written yet (`sgBusyRetry`,
+`internal/platform/project/cloud_writes_pve.go`): the lock refusal on a rule
+add, edit or delete and on a group delete, and the busy answer when the refused
+write is the first one of the request. The
 slot is per API process. Reads are not held. The site's total is on the
 provider's Quota tab (`GET /api/v1/admin/service/{id}/firewall-size`,
 `pve.Service.FirewallFileLines`), with a warning above
@@ -1598,7 +1605,8 @@ server behind (`internal/cloud/pve/building.go`):
 - **While a VM has a build name it is nobody's server.** The sync writes no `SERVER` and no `VOLUME` row for it
   (`skipVM`), so it is not billed and not listed, and `ResolveVM`, which every tenant operation on a VM goes through
   (power, console, attach, a load balancer member), refuses it (`ErrBuilding`). The API answers that refusal with
-  `409` `The server is still being created. Try again in a moment` and `Retry-After: 10`, so a caller tries again
+  `409` `The server is still being created. Try again in a moment` and `Retry-After: 10` (`HTTPError.RetryAfter`,
+  which `httpx.WriteError` writes as the header), so a caller tries again
   instead of taking the server for gone, and a VM in another project's pool stays `404` `Server not found`. A volume
   extend keeps its own `409` `Cannot verify the volume's live server on its node`, with no `Retry-After`, for any
   failure of that lookup (`internal/cloud/pve/volume.go`). The delete guards of networks and security groups still see it: they read the pool, not the rows.

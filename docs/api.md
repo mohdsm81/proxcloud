@@ -46,6 +46,24 @@ envelope (`pkg/httpx/response.go`):
 - A few endpoints return a bare object/list with no envelope (e.g.
   `account/details`, some affiliate reads) via `Raw`.
 
+### API level
+
+Every answer to an authenticated caller carries the header `X-Proxcloud-Api-Level`: one whole number for what this
+API can do. It goes up by one with each change a client can depend on and never goes down. A client that needs a
+feature reads the header on its first call and stops, before it writes anything, when the number is lower than the
+level that added the feature. A site that sends no such header is older than level 1.
+
+| Level | Adds |
+|---|---|
+| 1 | The header itself |
+| 2 | `Retry-After` on a network change that met the site's network lock, and on a security group create or a rule add, edit or delete that met a busy firewall before its first write, and on those and a group delete that could not start for the provider's other security group changes ([Error model](#error-model), `409`) |
+| 3 | `GET /api/v1/project/{id}/public-networks` answers a project token of any level |
+
+The header says nothing about the release, which a project token cannot read. It is absent for an anonymous caller and
+on an answer that refuses the credential itself: a `401`, the `403` of an organization's sign-in rules, and the `403`
+or `404` a project token gets outside its project or its routes. A change that raises the level adds its row here in
+the same pull request (`apiLevel`, `internal/server/server.go`).
+
 ### Project tokens
 
 Use a signed-in customer session for these three routes. You must have access to the project. No API token can manage these tokens.
@@ -502,7 +520,10 @@ A create, a `DELETE` of a network and the actions `ADD_SUBNET`, `REMOVE_SUBNET` 
 `SET_SNAT` answer one of two `409`s when the site cannot take a network change now:
 `Another network change is being applied — retry in a moment`, and `Network changes
 are paused on this site until its operator finishes a repair. Try again after that.`
-The second has its reason on the provider (`config.networkChanges`, below). A
+The first carries `Retry-After: 5`: a site applies one network change at a time, the
+request met the lock before it staged anything, and the same request can be sent again
+after 5 seconds. The second carries no `Retry-After`: only the operator ends it,
+and its reason is on the provider (`config.networkChanges`, below). A
 `SET_SNAT` to the value the subnet has already answers `200` and applies nothing.
 
 <a id="project-public-network-policy"></a>Project public-network policy: `GET /api/v1/project/{id}/public-networks` lists
@@ -511,7 +532,9 @@ the external (public) networks the project is allowed to use, and
 the project's `publicNetworkIds` allow-list. `null` or an omitted field allows
 all public networks; `[]` allows none. A bare `networkId` allows that network
 on every attached provider that has it. `serviceId/networkId` allows it only
-on the named provider. Both forms can appear in the same list. The GET response
+on the named provider. Both forms can appear in the same list. The GET answers a
+person who can see the project, and a [project token](#project-tokens) of any level
+(`read` is enough; before API level 3 a token got `404`). Each row is `id` and `name`. The GET response
 and the `networkId` in a server action still use bare network IDs. For more than one Proxmox provider, the operator console saves specific selections as `serviceId/networkId`. Older API versions ignore qualified entries. After rollback review and save the allow-list again, checking that a bare ID does not grant unintended access on another cluster.
 
 There are no floating IPs on Proxmox: public reachability is the
@@ -546,8 +569,18 @@ characters, or the answer is `400`.
 Every write to that configuration goes to Proxmox one at a time per provider. When Proxmox answers that its own lock
 of the file timed out (`500 cfs-lock 'firewall-cluster' error: got lock request timeout`), nothing was written and
 the write is sent again, up to three times; after that a group create, `ADD_RULE`, `UPDATE_RULE`, `DELETE_RULE` and a
-group delete answer `409` with `The firewall is busy with other changes. Try again in a moment`. After a rule add,
-edit or delete the cache row of that group alone is read again.
+group delete answer `409` with `The firewall is busy with other changes. Try again in a moment`. That answer carries
+`Retry-After: 5` where the refused write was the first one of the request, so nothing was made or removed and the
+same request can be sent again: a group create, `DELETE_RULE`, whose first write is the delete of the rule, and
+`ADD_RULE` and `UPDATE_RULE` with `remoteIpPrefix` or no remote, where the new rule is the first write. It carries no `Retry-After`
+on `ADD_RULE` and `UPDATE_RULE` with `remoteGroupId`, where the member set of that group is written before the rule,
+and on a group delete, which removes the rules first: read the group before you repeat one of these. An `UPDATE_RULE`
+whose new rule went in and whose old rule could not be removed says so in its own `409`, without `Retry-After`.
+
+The rule actions and a group delete first wait up to 30 seconds for the provider's other security group changes.
+When that wait runs out, `ADD_RULE`, `UPDATE_RULE`, `DELETE_RULE` and a group delete answer `409` with `Another
+firewall change is running. Try again in a moment` and `Retry-After: 5`, whatever the rule: the request had not
+started. After a rule add, edit or delete the cache row of that group alone is read again.
 
 `GET /api/v1/admin/service/{id}/firewall-size` (`admin:service:read`, a Proxmox provider; `400` for another kind,
 `502` when Proxmox cannot be read) answers `{"lines": n, "warnAbove": 5000}`: the rules and IP set entries of the
@@ -3628,7 +3661,7 @@ resource of one type" under [Route groups](#route-groups)).
 | `401` | Not authenticated — missing/invalid token (empty body, `WWW-Authenticate: Bearer`). On `/mcp` a refused credential gets the reason in `errors.message`, and only a request without one gets the RFC 9728 challenge ([auth.md](auth.md#rfc-9728-discovery-mcp-oauth)). |
 | `403` | Authenticated but not authorized — e.g. wrong realm at the Admin API gate, or an MCP principal whose realm has no toolset. For a missing permission `errors.details` says which one ([below](#a-missing-permission)). |
 | `404` | Resource not found. Also the answer, with or without a credential, for a path no route serves under any method (`not_found`; `NOT_FOUND` under `/admin-api/v1`); a path a route serves answers `401` without a credential, whatever the method. |
-| `409` | Conflict — e.g. creating a resource that already exists, or a project `/init` cannot bring up. An operation on a server still being built answers `The server is still being created. Try again in a moment`. During control plane creation, `GET_KUBECONFIG` and `ROTATE_KUBECONFIG` answer `The control plane is still being created. Try again in a moment.` if the control plane or its Secret is missing. Both answers include `Retry-After: 10`: repeat the request after 10 seconds while that header is present. See [when to stop retrying a kubeconfig download or rotation](managed-k8s.md#downloading-the-kubeconfig). Missing or foreign projects, servers and clusters answer `404`. |
+| `409` | Conflict — e.g. creating a resource that already exists, or a project `/init` cannot bring up. An operation on a server still being built answers `The server is still being created. Try again in a moment`. During control plane creation, `GET_KUBECONFIG` and `ROTATE_KUBECONFIG` answer `The control plane is still being created. Try again in a moment.` if the control plane or its Secret is missing. Both answers include `Retry-After: 10`: repeat the request after 10 seconds while that header is present. See [when to stop retrying a kubeconfig download or rotation](managed-k8s.md#downloading-the-kubeconfig). A `409` with `Retry-After` was refused before the request changed anything: send the same request again after that many seconds. The others that carry it are a create whose `Idempotency-Key` is still in use, a network change that met the site's network lock, and a security group create or a rule add, edit or delete that met a busy firewall before its first write ([Route groups](#route-groups)). A `409` without the header gives no such promise. Missing or foreign projects, servers and clusters answer `404`. |
 | `413` | The request body is larger than the route accepts (1 MiB unless the route has its own bound, see [configuration.md](configuration.md#server)). |
 | `422` | An `Idempotency-Key` was sent again with a different request body or provider. |
 | `429` | Too many mutating requests from this principal; `Retry-After` and the message say how many seconds to wait. The resource list (`POST /api/v1/project/{id}/resource`) and a call of `/mcp` itself are not counted; an MCP tool call is counted as the request it runs, and its `429` is the tool's error text ([configuration.md](configuration.md#server)). |

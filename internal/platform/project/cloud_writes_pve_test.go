@@ -205,9 +205,17 @@ func TestServerLookupErr(t *testing.T) {
 }
 
 // The Retry-After of "still being created" goes with the answer, however the error reaches fail: as the mapping gives
-// it, wrapped by a caller, or as a copy (WithCause). No other refusal gets it.
+// it, wrapped by a caller, or as a copy (WithCause). So does the one of a network change that met the site's lock and
+// of a security group create that met a busy firewall: all three were refused before anything changed. A rule add,
+// edit or delete gets it when the provider's firewall lock stayed taken, and for a busy firewall only when the refused
+// write is the first one (sgBusyRetry). No other refusal gets it: not a busy firewall after another write of the same
+// change, and not network changes paused for a repair.
 func TestStillBeingCreatedAnswersRetryAfter(t *testing.T) {
 	building := pveVolumeErr(fmt.Errorf("%w (vm 100)", pve.ErrBuilding))
+	byRange, byGroup := pve.FirewallRule{Type: "in", Source: "192.0.2.0/24"}, pve.FirewallRule{Type: "out", Dest: pve.RemoteGroupRef("g1")}
+	rule := func(err error, r *pve.FirewallRule) error {
+		return sgBusyRetry(sgRuleErr(err), err, !sgRemoteIsGroup(r))
+	}
 	for name, tt := range map[string]struct {
 		err   error
 		retry string
@@ -216,6 +224,17 @@ func TestStillBeingCreatedAnswersRetryAfter(t *testing.T) {
 		"wrapped":        {fmt.Errorf("retire the server: %w", building), "10"},
 		"a copy":         {building.WithCause(errors.New("pve: vm 100")), "10"},
 		"another 409":    {pveVolumeErr(&pve.ConflictError{Msg: "Detach the volume before deleting it"}), ""},
+		"network lock":   {errNetworkBusy, "5"},
+		"group create":   {sgCreateErr(fmt.Errorf("create group: %w", pve.ErrFirewallBusy)), "5"},
+		"busy firewall":  {pveVolumeErr(pve.ErrFirewallBusy), ""},
+		"rule by range":  {rule(pve.ErrFirewallBusy, &byRange), "5"},
+		"rule by group":  {rule(pve.ErrFirewallBusy, &byGroup), ""},
+		"rule, lock":     {rule(fmt.Errorf("add: %w", pve.ErrFirewallLockBusy), &byGroup), "5"},
+		"rule, other":    {rule(&pve.ConflictError{Msg: "The rules of this security group have changed"}, &byRange), ""},
+		"group delete":   {sgBusyRetry(pveVolumeErr(pve.ErrFirewallLockBusy), pve.ErrFirewallLockBusy, false), "5"},
+		"its rules busy": {sgBusyRetry(pveVolumeErr(pve.ErrFirewallBusy), pve.ErrFirewallBusy, false), ""},
+		"lock elsewhere": {pveVolumeErr(pve.ErrFirewallLockBusy), ""},
+		"network paused": {pveVolumeErr(&pve.ApplyRefused{}), ""},
 		"missing server": {serverLookupErr(nil), ""},
 	} {
 		w := httptest.NewRecorder()

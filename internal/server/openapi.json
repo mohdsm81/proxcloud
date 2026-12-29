@@ -1,5 +1,21 @@
 {
  "components": {
+  "headers": {
+   "ApiLevel": {
+    "description": "What this API can do, as one whole number that only goes up. Sent to an authenticated caller; absent for an anonymous one and when the credential itself is refused. A client that needs a feature checks that the number is at least the level that added it (docs/api.md, API level).",
+    "schema": {
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "RetryAfter": {
+    "description": "Seconds to wait before sending the same request again. On a 409 it also says the request was refused before it changed anything (docs/api.md, Error model); a 409 without it gives no such promise. On a 429 it is the wait of the write rate limit.",
+    "schema": {
+     "minimum": 1,
+     "type": "integer"
+    }
+   }
+  },
   "responses": {
    "Error": {
     "content": {
@@ -9,7 +25,15 @@
       }
      }
     },
-    "description": "Any other error in the error envelope; `errors.code` is the HTTP status."
+    "description": "Any other error in the error envelope; `errors.code` is the HTTP status.",
+    "headers": {
+     "Retry-After": {
+      "$ref": "#/components/headers/RetryAfter"
+     },
+     "X-Proxcloud-Api-Level": {
+      "$ref": "#/components/headers/ApiLevel"
+     }
+    }
    },
    "Success": {
     "content": {
@@ -19,7 +43,12 @@
       }
      }
     },
-    "description": "Success, in the CustomHttpResponse envelope (data holds the answer; an operation may answer another 2xx status, or a bare body where it says so)."
+    "description": "Success, in the CustomHttpResponse envelope (data holds the answer; an operation may answer another 2xx status, or a bare body where it says so).",
+    "headers": {
+     "X-Proxcloud-Api-Level": {
+      "$ref": "#/components/headers/ApiLevel"
+     }
+    }
    },
    "Unauthorized": {
     "description": "No valid credential: empty body and `WWW-Authenticate: Bearer`.",
@@ -5221,6 +5250,7 @@
   },
   "/api/v1/project/{id}/public-networks": {
    "get": {
+    "description": "The public networks this project may attach a server to, each with `id` and `name`, on the provider named by `x-service-id`. A project token of any level can read it (API level 3).",
     "operationId": "getProjectByIdPublicNetworks",
     "parameters": [
      {
