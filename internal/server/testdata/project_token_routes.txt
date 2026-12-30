@@ -494,6 +494,7 @@
 /api/v1/project/{id}/registry/attachments/{clusterId}/namespaces GET
 /api/v1/project/{id}/registry/attachments/{clusterId}/repair POST
 /api/v1/project/{id}/registry/cluster-access POST
+/api/v1/project/{id}/registry/image-report GET:read
 /api/v1/project/{id}/registry/lifecycle GET:read PUT:manage
 /api/v1/project/{id}/registry/lifecycle/preview POST:read
 /api/v1/project/{id}/registry/lifecycle/runs GET:read
