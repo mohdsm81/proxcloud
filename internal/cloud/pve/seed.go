@@ -383,6 +383,14 @@ func seedVolOf(cfg VMConfig) string {
 	return seed
 }
 
+// SeedCDVolume returns the platform seed in the selected cloud-init slot only if it is a CD.
+func (cfg VMConfig) SeedCDVolume() string {
+	if slices.Contains(strings.Split(cfg.Str(cloudInitSlot(cfg)), ","), "media=cdrom") {
+		return seedVolOf(cfg)
+	}
+	return ""
+}
+
 // PickSeedStorage is the storage a seed CD goes on for a VM on node: the configured one, else the
 // first active iso storage there, shared ones first (a CD on node-local storage blocks migration).
 func PickSeedStorage(caps map[string]StorageCapability, node, configured string) string {
@@ -503,6 +511,9 @@ func (s *Service) attachSeedISO(ctx context.Context, node string, vmid int, stor
 		if err != nil {
 			return err
 		}
+	}
+	if err := s.SeedArtifacts.mutation(ctx, artifact, true); err != nil { // still ours after the upload's wait
+		return err
 	}
 	up, err = s.C.SetVMConfig(ctx, node, vmid, map[string]string{slot: artifact.Volume + ",media=cdrom", "digest": cfg.Str("digest")})
 	if err == nil {
