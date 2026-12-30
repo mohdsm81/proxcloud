@@ -20,6 +20,7 @@ no installed service, portal route, startup hook or default network traffic.
 | `kv.go`: `Namespace.Read`, `Write`, `Restore` | Only a verified namespace supplies the header. Data calls take their own child token. Every write includes CAS; restore copies a historical value conditional on the last observed current version. Only an explicit `Reveal` returns fields. |
 | `engines.go`: `PrepareEngines` | Under the pending project's lock, recheck identity, inspect both [mounts](https://openbao.org/docs/api/system/mounts/), create only missing engines, then read back [KV v2](https://openbao.org/docs/api/secret/kv/kv-v2/) retention and CAS and the [Transit](https://openbao.org/docs/api/secret/transit/) no-upsert setting. Not a live drift repair. |
 | `transit.go`: `Key`, `CreateKey`, `RotateKey`, `Encrypt`, `Decrypt` | Reject missing or unsafe key flags. The caller serializes key changes; rotation checks versions before and after, not server-side CAS. Workloads send their own token only to the named operation. OpenBao handles all cryptography. |
+| `snapshot.go`: `Snapshot`, `RestoreSnapshot` | The root-scoped private [Raft API](https://openbao.org/docs/api/system/storage/raft/) streams a bounded gzip response to a synchronous reader and requires clean EOF. Restore uses an explicit length, distinct temporary authority and no forced fallback. Transport success cannot prove recovery. |
 
 The caller still owns authorization, audit, lifecycle and reservation of quota.
 Loopback mTLS fixtures exercise the contract, not a deployed OpenBao version.
@@ -50,6 +51,23 @@ runner generates it yet. Until recovery is supported, recorded Vault state
 blocks changes, including a queued Remove with generic data deletion consent.
 A chart-shaped Raft claim discovered in volume inventory also blocks Remove;
 this is not a complete offline disk inventory or permission to adopt a disk.
+
+`platformlife/vault_backup.go` uses the pinned store address on the internal
+TLS port 9444, with different write and verification principals. `Save` checks
+the budget, WAL reserve and 15% free floor before every known-length part.
+It returns a receipt only after reading the exact version back and matching
+size, SHA-256 and sealed archive structure. No snapshot is written to disk or
+the portal database. The caller must provide the live space readings, verified
+cluster identity and lock. No scheduler or retention policy is active yet.
+
+`vault_restore.go` accepts only a protected snapshot receipt and the
+controller's proof of an isolated target, distinct volume, matching pin,
+generation and cluster, checked recovery kit and frozen source. It verifies
+the exact object version before an ordinary restore and checks it again
+while streaming. Failure after dispatch is uncertain, never a retry signal.
+`VaultFenceState.Next` requests owner review when both rollback sets may be
+stale or the journal cannot be trusted. It does not re-enable access. No
+controller issues this proof or opens a restore route yet.
 
 ## GitHub App and build state
 
