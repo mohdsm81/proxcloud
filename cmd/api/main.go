@@ -451,6 +451,9 @@ func run() error {
 	}
 	projectH.SetSandboxSafety(pg.C("sandbox_safety"), mailSvc)
 	// Proxmox VE — enables proxmox provisioning (project pool) + the VM write surface.
+	if err := cloudRepo.EnsureVolumeIdentities(context.Background()); err != nil {
+		return fmt.Errorf("volume identity store: %w", err)
+	}
 	holderOps := pve.NewHolderOperationRepo(pg)
 	if err := holderOps.Ensure(context.Background()); err != nil {
 		return fmt.Errorf("holder operation store: %w", err)
@@ -491,6 +494,8 @@ func run() error {
 			return err == nil && store == s.MediaStore && live.PVEMediaSettings().Profiles == s.MediaProfiles
 		}
 		s.HolderOperations = holderOps
+		s.VolumeIdentity, _ = es.Config["volumeIdentity"].(bool)
+		s.VolumeProfile = es.PVEVolumeProfileFunc()
 		s.SeedArtifacts = pve.NewSeedArtifactRepo(pg)
 		// Security group writes: one writer per provider, and the addresses a group's members are known by.
 		s.FirewallLock = lock.New(pg).Hold

@@ -36,13 +36,25 @@ func (r *Repo) UpdateIfUnchanged(ctx context.Context, expected, fresh *CloudReso
 			return err
 		}
 		cur := stored.CloudResource
-		if !stored.accepts(fresh) || !sameInventoryRow(&cur, expected) {
+		if !stored.accepts(fresh) || !sameInventoryRow(&cur, expected) || !volumeRefreshAllowed(&cur, fresh) {
 			return nil
 		}
 		if err := r.settleAddons(tc, &cur, fresh.Data); err != nil {
 			return err
 		}
 		record := toDbRecord(fresh)
+		if cur.UID == "" && fresh.VerifiedVolume && eligibleVolume(&cur) {
+			n, err := r.resources.Count(tc, matchByServiceExternal(&cur))
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return ErrVolumeIdentity
+			}
+			if err := r.issueVolumeUID(tc, cur.ID, fresh, record); err != nil {
+				return err
+			}
+		}
 		if cur.Type == TypeBucket && cur.CreatedAt == nil && fresh.CreatedAt != nil {
 			record["createdAt"] = fresh.CreatedAt
 		}
@@ -66,7 +78,7 @@ func (r *Repo) DeleteAndArchiveIfUnchanged(ctx context.Context, expected *CloudR
 		if err != nil || !found {
 			return err
 		}
-		if !sameInventoryRow(&cur, expected) {
+		if !sameInventoryRow(&cur, expected) || cur.UID != "" && cur.MovingSince != nil {
 			return nil
 		}
 		if err := r.archive(tc, &cur, now, InventorySnapshotHash(&cur)); err != nil {
@@ -86,12 +98,18 @@ func (r *Repo) InsertIfAbsent(ctx context.Context, res *CloudResource) (bool, er
 	}
 	inserted := false
 	err := r.db.WithTx(ctx, func(tc context.Context) error {
+		if err := r.lockVolumeInventory(tc, res); err != nil {
+			return err
+		}
 		if err := r.db.LockXact(tc, externalIDLock(res.ServiceID, res.ExternalID)); err != nil {
 			return err
 		}
 		var cur CloudResource
 		_, found, err := r.resources.FindOneForUpdate(tc, matchByServiceExternal(res), &cur)
 		if err != nil || found {
+			return err
+		}
+		if err := r.checkVolumeInsert(tc, res); err != nil {
 			return err
 		}
 		if retired, err := r.retiredDatabase(tc, res); err != nil || retired {
@@ -102,6 +120,13 @@ func (r *Repo) InsertIfAbsent(ctx context.Context, res *CloudResource) (bool, er
 			return err
 		}
 		doc := toDbRecord(res)
+		if res.VerifiedVolume && eligibleVolume(res) {
+			id := pgdoc.NewID()
+			doc["_id"] = id
+			if err := r.issueVolumeUID(tc, id, res, doc); err != nil {
+				return err
+			}
+		}
 		if res.CreatedAt != nil {
 			doc["createdAt"] = res.CreatedAt
 		}

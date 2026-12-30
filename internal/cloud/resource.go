@@ -73,7 +73,13 @@ type Info struct {
 // persistence. There is NO optimistic-lock version field
 // other than `UpdatedAt` (the OCC comparison key).
 type CloudResource struct {
-	ID               string         `json:"id,omitempty"`
+	ID string `json:"id,omitempty"`
+	// UID and VolumeBillingID belong to the logical disk, not its current
+	// provider projection. Only the volume identity transaction writes them.
+	UID             string `json:"uid,omitempty"`
+	VolumeBillingID string `json:"volumeBillingId,omitempty"`
+	// VerifiedVolume is set only after the PVE inventory proof, never by JSON.
+	VerifiedVolume   bool           `json:"-"`
 	ProjectID        string         `json:"projectId,omitempty"`
 	UserID           string         `json:"userId,omitempty"`
 	ExternalID       string         `json:"externalId,omitempty"`
@@ -103,7 +109,7 @@ type CloudResource struct {
 	// from the backup. Only SetDataSince writes it, so a sync's update leaves it alone.
 	DataSince *time.Time `json:"dataSince,omitempty"`
 	// ExternalIDSince is when the resource took its current external id, on a row that followed a rename (a retyped disk).
-	// Only ChangeExternalID writes it, so a sync's update leaves it alone.
+	// Rename and move settlement write it; a sync's update leaves it alone.
 	ExternalIDSince *time.Time `json:"externalIdSince,omitempty"`
 	// PowerTask is the digest (pve.UPID.Digest) of the last power task Proxmox accepted for a SERVER row: a power
 	// job writes its fault only while the row still carries its own task's digest, so a task from an earlier action
@@ -113,8 +119,7 @@ type CloudResource struct {
 	PowerTask string `json:"powerTask,omitempty"`
 	// MovingSince is set while the portal moves the resource to a new external id (a retype, an attach to another
 	// server, a server's delete that keeps the volume). A sync that meanwhile finds the old id gone keeps the row, so
-	// the move can carry it over (ChangeExternalID). Only MarkMoving, MarkMovingIfUnchanged and ChangeExternalID
-	// write it; past MoveKeepFor a sync treats the row as usual.
+	// the move can carry it over. UID-bound disks never release this mark by age.
 	MovingSince *time.Time `json:"movingSince,omitempty"`
 	// DatabaseDisk is the last reading of how full the disk of a DATABASE_CLUSTER is (dbaas/diskuse.go), with the size and
 	// the number of instances the row had then. Only SetDatabaseDisk writes it: toDbRecord leaves it out, so a refresh of
@@ -137,13 +142,12 @@ func (r *CloudResource) PendingCreate() bool {
 	return r.Type == TypeServer && strings.HasPrefix(r.ExternalID, BuildNamePrefix)
 }
 
-// MoveKeepFor bounds MovingSince: a portal that died mid-move must not keep a gone resource's row for good.
-// ponytail: fixed bound; a disk copy longer than this splits its row as before the marker existed.
+// MoveKeepFor bounds legacy move handling and the wait for a heavy copy, not a UID proof's lifetime.
 const MoveKeepFor = 3 * time.Hour
 
 // Moving reports whether the portal is moving the resource to a new external id (see MovingSince).
 func (r *CloudResource) Moving(now time.Time) bool {
-	return r.MovingSince != nil && now.Sub(*r.MovingSince) < MoveKeepFor
+	return r.MovingSince != nil && (r.UID != "" || now.Sub(*r.MovingSince) < MoveKeepFor)
 }
 
 // ServerIsVolumeBacked recognizes both the platform marker and the legacy

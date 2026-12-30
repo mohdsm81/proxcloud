@@ -135,6 +135,9 @@ func (r *Repo) upsert(ctx context.Context, res *CloudResource, merge func(cached
 	}
 	var out CloudResource
 	err := r.db.WithTx(ctx, func(tc context.Context) error {
+		if err := r.lockVolumeInventory(tc, res); err != nil {
+			return err
+		}
 		if err := r.db.LockXact(tc, externalIDLock(res.ServiceID, res.ExternalID)); err != nil {
 			return err
 		}
@@ -170,6 +173,9 @@ func (r *Repo) upsert(ctx context.Context, res *CloudResource, merge func(cached
 			}
 			if own && res.ProjectID != "" && cur.ProjectID != res.ProjectID {
 				return &ExternalIDHeldError{ExternalID: res.ExternalID, ProjectID: cur.ProjectID, RowID: id}
+			}
+			if !volumeRefreshAllowed(&cur, res) {
+				return ErrRowGone
 			}
 			if merge != nil && res.Data != nil {
 				merge(cur.Data, res.Data)
@@ -207,6 +213,9 @@ func (r *Repo) upsert(ctx context.Context, res *CloudResource, merge func(cached
 				return err
 			}
 		} else {
+			if err := r.checkVolumeInsert(tc, res); err != nil {
+				return err
+			}
 			if retired, err := r.retiredDatabase(tc, res); err != nil {
 				return err
 			} else if retired {
@@ -260,6 +269,9 @@ func (r *Repo) update(ctx context.Context, res *CloudResource, own bool) (*Cloud
 		cur := stored.CloudResource
 		if own && res.ProjectID != "" && cur.ProjectID != res.ProjectID {
 			return &ExternalIDHeldError{ExternalID: res.ExternalID, ProjectID: cur.ProjectID, RowID: id}
+		}
+		if !volumeRefreshAllowed(&cur, res) {
+			return ErrRowGone
 		}
 		// OCC guard: proceed only when stored updatedAt ≤ incoming. An incoming write without a
 		// timestamp is rejected. A stored row without one is older than any read: rejecting it
@@ -315,10 +327,13 @@ func (r *Repo) ChangeExternalID(ctx context.Context, res *CloudResource, externa
 			return err
 		}
 		var cur databaseRow
-		if found, err := r.resources.Get(tc, res.ID, &cur); err != nil {
+		if found, err := r.resources.GetForUpdate(tc, res.ID, &cur); err != nil {
 			return err
 		} else if !found {
 			return ErrRowGone
+		}
+		if cur.UID != "" {
+			return ErrVolumeIdentity
 		}
 		if cur.Registration != nil {
 			return ErrDatabaseRegistration
@@ -329,6 +344,9 @@ func (r *Repo) ChangeExternalID(ctx context.Context, res *CloudResource, externa
 			return err
 		}
 		for i := range held {
+			if held[i].UID != "" {
+				return ErrVolumeIdentity
+			}
 			if held[i].Registration != nil {
 				return ErrDatabaseRegistration
 			}
@@ -350,6 +368,19 @@ func (r *Repo) ChangeExternalID(ctx context.Context, res *CloudResource, externa
 
 // MarkMoving sets (t) or clears (nil) CloudResource.MovingSince.
 func (r *Repo) MarkMoving(ctx context.Context, res *CloudResource, t *time.Time) error {
+	if res.Type == TypeVolume {
+		if res.UID != "" {
+			return ErrVolumeIdentity
+		}
+		ok, err := r.MarkMovingIfUnchanged(ctx, res, t)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrVolumeIdentity
+		}
+		return nil
+	}
 	var err error
 	if t == nil {
 		_, err = r.resources.SetByID(ctx, res.ID, nil, []string{"movingSince"})
@@ -366,6 +397,12 @@ func (r *Repo) MarkMoving(ctx context.Context, res *CloudResource, t *time.Time)
 // statement, which reports whether it wrote. An error leaves open whether it did.
 func (r *Repo) MarkMovingIfUnchanged(ctx context.Context, res *CloudResource, t *time.Time) (bool, error) {
 	filter := pgdoc.M{"_id": res.ID, "movingSince": nil}
+	if res.Type == TypeVolume {
+		if res.UID != "" {
+			return false, ErrVolumeIdentity
+		}
+		filter["uid"], filter["externalId"], filter["serviceId"], filter["projectId"] = nil, res.ExternalID, res.ServiceID, res.ProjectID
+	}
 	if res.MovingSince != nil {
 		// The stored text, not the instant: a timestamptz would round the nanoseconds a mark is written with.
 		filter["movingSince"] = res.MovingSince.Format(time.RFC3339Nano)
@@ -383,8 +420,12 @@ func (r *Repo) MarkMovingIfUnchanged(ctx context.Context, res *CloudResource, t 
 
 func guardedVolumeFilter(res *CloudResource) pgdoc.M {
 	v, _ := res.Data["volume"].(map[string]any)
+	var uid any
+	if res.UID != "" {
+		uid = res.UID
+	}
 	return pgdoc.M{"_id": res.ID, "type": TypeVolume, "serviceId": res.ServiceID, "projectId": res.ProjectID,
-		"externalId": res.ExternalID, "data.volume.vmid": v["vmid"], "data.volume.pveUUID": v["pveUUID"], "movingSince": nil}
+		"externalId": res.ExternalID, "data.volume.vmid": v["vmid"], "data.volume.pveUUID": v["pveUUID"], "movingSince": nil, "uid": uid}
 }
 
 // MarkGuardedVolume only acquires an unmarked row or releases this exact
@@ -411,7 +452,7 @@ func (r *Repo) MarkGuardedVolume(ctx context.Context, res *CloudResource, stamp 
 // replace a destination row, and publish the carrier data and new external
 // ID in the same conditional update that drops this acquisition's mark.
 func (r *Repo) FollowGuardedVolume(ctx context.Context, old, fresh *CloudResource, merge func(map[string]any, map[string]any)) error {
-	if old.MovingSince == nil || fresh.ExternalID == "" || old.ProjectID != fresh.ProjectID || old.Type != TypeVolume || fresh.Type != TypeVolume {
+	if old.UID != "" || old.MovingSince == nil || fresh.ExternalID == "" || old.ProjectID != fresh.ProjectID || old.Type != TypeVolume || fresh.Type != TypeVolume {
 		return ErrRowGone
 	}
 	return r.db.WithTx(ctx, func(tc context.Context) error {
@@ -679,6 +720,18 @@ func (r *Repo) DeleteAndArchive(ctx context.Context, res *CloudResource, now tim
 		if err != nil {
 			return err
 		}
+		if res.Type == TypeVolume && res.ID != "" {
+			var cur CloudResource
+			found, err := r.resources.GetForUpdate(tc, res.ID, &cur)
+			if err != nil || !found {
+				return err // a superseded projection is not a second deletion
+			}
+			if cur.Type != res.Type || cur.ProjectID != res.ProjectID || cur.ServiceID != res.ServiceID || cur.ExternalID != res.ExternalID ||
+				cur.UID != "" && (cur.MovingSince != nil || res.UID != "" && cur.UID != res.UID) {
+				return ErrVolumeIdentity
+			}
+			res = &cur
+		}
 		if res.Type == TypeDatabaseCluster {
 			// Read the server-only cleanup binding under the lock, before DELETE.
 			if err := r.archive(tc, res, now); err != nil {
@@ -806,6 +859,8 @@ func (r *Repo) archive(ctx context.Context, res *CloudResource, now time.Time, s
 func historyOf(res *CloudResource, deletedAt time.Time) History {
 	return History{
 		CloudResourceID: res.ID,
+		UID:             res.UID,
+		VolumeBillingID: res.VolumeBillingID,
 		Region:          res.Region,
 		ServiceID:       res.ServiceID,
 		Type:            res.Type,

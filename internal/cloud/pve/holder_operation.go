@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mutex-solutions/proxcloud/internal/cloud"
 	"github.com/mutex-solutions/proxcloud/internal/platform/lock"
 )
 
@@ -36,10 +37,11 @@ func (b HolderBudgets) defaults() HolderBudgets {
 }
 
 type holderVMIdentity struct {
-	Node  string            `json:"node"`
-	VMID  int               `json:"vmid"`
-	UUID  string            `json:"uuid"`
-	Disks map[string]string `json:"disks,omitempty"`
+	Node   string            `json:"node"`
+	VMID   int               `json:"vmid"`
+	UUID   string            `json:"uuid"`
+	Digest string            `json:"digest,omitempty"`
+	Disks  map[string]string `json:"disks,omitempty"`
 }
 type holderProof struct {
 	Kind       string            `json:"kind"`
@@ -51,7 +53,9 @@ type holderProof struct {
 	Slot       string            `json:"slot,omitempty"`
 	TargetSlot string            `json:"targetSlot,omitempty"`
 	Disk       string            `json:"disk,omitempty"`
+	Volume     *cloud.VolumeMove `json:"volume,omitempty"`
 	observed   *KeptVolume       // request-local output only; never part of durable evidence
+	allocated  *string           // exact volid observed at allocation, never persisted as a command
 }
 
 type holderSessionKey struct{}
@@ -255,10 +259,14 @@ func (s *Service) holderCurrentConfig(ctx context.Context, node string, id int) 
 			pendingDeleted[p.Key] = true
 		}
 	}
+	digest := current.Str("digest")
 	delete(current, "digest")
 	delete(merged, "digest")
 	if !configsMatchWithPendingDeletes(current, merged, pendingDeleted) {
 		return nil, errors.New("VM current and pending config differ")
+	}
+	if digest != "" {
+		current["digest"] = digest
 	}
 	return current, nil
 }
@@ -330,6 +338,12 @@ func (s *Service) holderProofForChecked(ctx context.Context, project, kind strin
 			return p, errors.Join(errGuardedRolesChanged, err)
 		}
 	}
+	if moves, _ := ctx.Value(volumeMovesKey{}).(VolumeMoves); err == nil && moves.tracked() && (kind == "move" || kind == "retype" || kind == "config") {
+		if !maps.Equal(p.Source.Disks, diskIdentity(current)) || current.Str("digest") == "" {
+			return p, cloud.ErrVolumeIdentity
+		}
+		p.Source.Digest = current.Str("digest")
+	}
 	if err == nil && check != nil {
 		// Journal the final observation only after comparing both guarded maps.
 		p.Source.Disks = diskIdentity(current)
@@ -354,6 +368,10 @@ func (s *Service) holderTask(ctx context.Context, p holderProof, budget time.Dur
 	}
 	// A cleanup caller may have stripped cancellation. Never strip the lease
 	// owner's cancellation/deadline when dispatching or observing a mutation.
+	if err := bindVolumeMove(ctx, &p); err != nil {
+		return err
+	}
+	moves, _ := ctx.Value(volumeMovesKey{}).(VolumeMoves)
 	ctx = h.work
 	if err := s.holderCheck(ctx); err != nil {
 		return err
@@ -387,7 +405,7 @@ func (s *Service) holderTask(ctx context.Context, p holderProof, budget time.Dur
 		}
 		return fmt.Errorf("%w: %v", holderPending(op), err)
 	}
-	if !validHolderUPID(up, p.Source) {
+	if !validHolderUPID(up, p.Source) || p.Volume != nil && !validVolumeTask(up, p) {
 		return fmt.Errorf("%w: mutation returned no valid task identity", holderPending(op))
 	}
 	op.UPID = up
@@ -397,14 +415,22 @@ func (s *Service) holderTask(ctx context.Context, p holderProof, budget time.Dur
 	if err != nil {
 		return fmt.Errorf("%w: task reply could not be saved", holderPending(op))
 	}
-	return s.observeHolder(ctx, op, false)
+	if err := s.observeHolder(ctx, op, false); err != nil {
+		return err
+	}
+	if op.volumeResult != nil {
+		// The next cross-node hop must start at this exact carrier.
+		delete(moves, p.Disk)
+		moves[op.volumeResult.ExternalID] = op.volumeResult
+	}
+	return nil
 }
 func (s *Service) observeHolder(ctx context.Context, op *HolderOperation, recovery bool) error {
 	h := holderFrom(ctx)
 	if h == nil {
 		return errors.New("holder recovery requires a lease")
 	}
-	if recovery && op.UPID == "" {
+	if recovery && (op.UPID == "" || op.Proof.Volume != nil && !validVolumeTask(op.UPID, op.Proof)) {
 		return holderPending(op)
 	} // no TTL/blank-config guess ever
 	budget := h.budgets.Config
@@ -441,7 +467,9 @@ func (s *Service) observeHolder(ctx context.Context, op *HolderOperation, recove
 		// A create rejected before writing the destination cannot have an effect to read back.
 		ok := op.Proof.Kind == "create" && vmidTaken(r.Err, op.Proof.Source.VMID)
 		var err error
-		if !ok {
+		if op.Proof.Volume != nil {
+			op.volumeResult, ok, err = s.observeVolumeMove(settle, op.Proof, r.Outcome == TaskFailed)
+		} else if !ok {
 			ok, err = s.holderEffect(settle, op.Proof, r.Outcome == TaskFailed)
 		}
 		if !ok && r.Outcome == TaskSucceeded && op.Proof.Kind == "delete" {
@@ -578,6 +606,14 @@ func (s *Service) holderEffect(ctx context.Context, p holderProof, failed bool) 
 		return false, nil
 	case "config":
 		for k, v := range p.Params {
+			if p.allocated != nil && !failed {
+				volid, ok := allocatedVolumeID(p.Source.Disks, k, v, cfg)
+				if !ok {
+					return false, nil
+				}
+				*p.allocated = volid
+				continue
+			}
 			if strings.HasPrefix(k, "scsi") && strings.Contains(v, ":") && !strings.Contains(v, "vm-") {
 				store, size, _ := strings.Cut(v, ":")
 				n, _ := strconv.Atoi(size)

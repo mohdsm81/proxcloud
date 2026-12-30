@@ -34,7 +34,7 @@ func (s *Service) holderMove(ctx context.Context, project string, vm, target *Cl
 	}
 	p.Target = &t.Source
 	return s.holderTask(ctx, p, s.HolderBudgets.defaults().Config, func(q context.Context) (UPID, error) {
-		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free})
+		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free, Digest: p.Source.Digest, TargetDigest: p.Target.Digest})
 	})
 }
 
@@ -98,11 +98,12 @@ func (s *Service) holderKeepMove(ctx context.Context, project string, vm, target
 	}
 	p.Slot, p.TargetSlot, p.Disk = slot, free, observed.VolID
 	p.Target = &t.Source
-	if guarded {
+	moves, _ := ctx.Value(volumeMovesKey{}).(VolumeMoves)
+	if guarded || moves[p.Disk] != nil && moves[p.Disk].UID != "" {
 		p.observed = observed
 	}
 	return s.holderTask(ctx, p, s.HolderBudgets.defaults().Config, func(q context.Context) (UPID, error) {
-		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free})
+		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free, Digest: p.Source.Digest, TargetDigest: p.Target.Digest})
 	})
 }
 
