@@ -22,15 +22,16 @@ type Ledger struct {
 	serviceID, host string
 }
 
-// Open verifies the portal's provider mapping without reading its credentials.
-// It only installs schema for this operator-initiated meter, not during API startup.
-func Open(ctx context.Context, db *pgdoc.DB, serviceID string) (*Ledger, error) {
+var ErrNotManaged = errors.New("provider is not a managed RustFS gateway")
+
+// ForProvider verifies the mapping without reading credentials or installing schema.
+func ForProvider(ctx context.Context, db *pgdoc.DB, serviceID string) (*Ledger, error) {
 	var endpoint string
 	err := db.Pool.QueryRow(ctx, `SELECT COALESCE(doc #>> '{config,s3Endpoint}', '') FROM "externalService"
 		WHERE id=$1 AND doc->>'type'='CLOUD' AND doc #>> '{config,provider}'='rustfs'
 		AND COALESCE(doc #>> '{config,platformInstallationId}', '') <> ''`, serviceID).Scan(&endpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, errors.New("provider is not a managed RustFS gateway")
+		return nil, ErrNotManaged
 	}
 	if err != nil {
 		return nil, err
@@ -40,6 +41,15 @@ func Open(ctx context.Context, db *pgdoc.DB, serviceID string) (*Ledger, error) 
 		(uri.Port() != "" && uri.Port() != "443") || uri.User != nil || uri.RawQuery != "" || uri.Fragment != "" ||
 		(uri.Path != "" && uri.Path != "/") {
 		return nil, errors.New("provider has an invalid managed S3 gateway endpoint")
+	}
+	return &Ledger{db: db, serviceID: serviceID, host: strings.ToLower(uri.Hostname())}, nil
+}
+
+// Open installs schema only for the operator-initiated meter, not on API reads.
+func Open(ctx context.Context, db *pgdoc.DB, serviceID string) (*Ledger, error) {
+	l, err := ForProvider(ctx, db, serviceID)
+	if err != nil {
+		return nil, err
 	}
 	if err := cloud.NewRepo(db).Ensure(ctx); err != nil {
 		return nil, err
@@ -64,11 +74,18 @@ func Open(ctx context.Context, db *pgdoc.DB, serviceID string) (*Ledger, error) 
 			return err
 		}
 		_, err = tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS s3_gateway_usage_service_time ON s3_gateway_usage (service_id, started_at)`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS s3_gateway_cursor (
+			service_id text NOT NULL, source text NOT NULL, seq bigint NOT NULL DEFAULT 0,
+			digest text NOT NULL DEFAULT '', inserted bigint NOT NULL DEFAULT 0, duplicates bigint NOT NULL DEFAULT 0,
+			unattributed bigint NOT NULL DEFAULT 0, skipped bigint NOT NULL DEFAULT 0, PRIMARY KEY(service_id,source))`)
 		return err
 	}); err != nil {
 		return nil, err
 	}
-	return &Ledger{db: db, serviceID: serviceID, host: strings.ToLower(uri.Hostname())}, nil
+	return l, nil
 }
 
 // Replay commits each eligible event separately; rerun the same export after
@@ -149,6 +166,10 @@ type Usage struct {
 	EgressGB    decimal.Decimal `json:"egress_gb"`
 }
 
+// Both operator reports and the portal preview use exactly these units.
+const classAExpr = `(method IN ('PUT','POST') OR (method='GET' AND scope='bucket'))`
+const responseBytesExpr = `(CASE WHEN method='GET' THEN bytes_sent ELSE 0 END)`
+
 func (u *Usage) setGB() { u.EgressGB = decimal.New(u.EgressBytes, -9) }
 
 type BucketUsage struct {
@@ -180,9 +201,9 @@ func (l *Ledger) Monthly(ctx context.Context, start time.Time) (Report, error) {
 	}
 	rows, err := l.db.Pool.Query(ctx, `SELECT COALESCE(project_id,''), COALESCE(resource_id,''),
 			CASE WHEN GROUPING(bucket)=0 THEN bucket ELSE '' END,
-			count(*) FILTER (WHERE method IN ('PUT','POST') OR (method='GET' AND scope='bucket')),
-			count(*) FILTER (WHERE method NOT IN ('PUT','POST') AND NOT (method='GET' AND scope='bucket')),
-			COALESCE(sum(bytes_sent) FILTER (WHERE method='GET'),0)::bigint,
+			count(*) FILTER (WHERE `+classAExpr+`),
+			count(*) FILTER (WHERE NOT `+classAExpr+`),
+			COALESCE(sum(`+responseBytesExpr+`),0)::bigint,
 			GROUPING(resource_id)
 		FROM s3_gateway_usage WHERE service_id=$1 AND started_at >= $2 AND started_at < $3
 		GROUP BY GROUPING SETS ((project_id), (project_id, resource_id, bucket))
