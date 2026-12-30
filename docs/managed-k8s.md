@@ -24,6 +24,44 @@ cluster's API, and Kamaji runs the cluster's control plane as pods there
 > no block volumes: see [section 9](#9-how-a-cluster-lands-on-proxmox). [Node groups with GPUs](#gpu-node-groups) ran with one card on a test site; scaling and a cluster upgrade have not been tried with a card. [Autoscaling](#autoscaling-a-node-group) ran once on a test site. Not run: the
 > installer's split mode end to end, and a NAS the workers reach without SNAT (the lab has none).
 
+## Optional cluster lifecycle registration
+
+Leave `config.cluster.lifecycle` absent while upgrading. Only after every API, worker, sync, teardown and
+billing replica supports this lifecycle may an operator enable it for **new, dedicated VM-worker clusters**
+without external RWX datasets. Use a direct verified HTTPS Kubernetes API origin. Configure `target` (the
+operator's logical management cluster ID), `epoch` (a unique registration generation) and `argoNamespaceUid`
+(the verified Argo namespace UID) as non-empty strings in that object. Do not reuse an epoch for a restored
+or replaced cluster. Never retarget a compute provider while it has outstanding claims. Rollback to writers
+that ignore this registration is not supported while registered rows exist.
+
+An unconfirmed create keeps its original row. Preserve the marker, credentials, addresses and any outstanding
+GPU reservations for operator reconciliation. Never infer creation identity by name or by a later list. A
+physical-worker binding writer must use the cluster lock and install the release guard before activation;
+absence from a VM inventory is not evidence about physical machines.
+
+Registration requires permission to list `clusters`, `machinehealthchecks`, `machinedeployments`, `machinesets`
+and `machines` in `cluster.x-k8s.io/v1beta2`, `kamajicontrolplanes` in `controlplane.cluster.x-k8s.io/v1alpha2`,
+`tenantcontrolplanes` in `kamaji.clastix.io/v1alpha1`, and `proxmoxmachines` and `proxmoxclusters` in
+`infrastructure.cluster.x-k8s.io/v1alpha2` in project namespaces. These are complete, unfiltered inventories.
+The default role is not expanded by this opt-in. The compute provider also needs a complete VM inventory,
+node membership and ACL visibility, and permission to verify revocation of cluster tokens.
+
+Before deleting, drain all CSI volumes and complete outstanding tasks through their existing owner. A registry
+row or an incomplete task blocks registered deletion: the portal cannot prove disk generation and attachments
+from a name and never deletes a CSI disk in this path. Choose gateways at creation: the portal refuses later
+gateway installation and migration. Do not replace Secrets manually; changed identities require reconciliation.
+Keep the provider, credentials and sync enabled through cleanup. The `proxcloud.io/cluster-delete-acceptance`
+finalizer preserves Kubernetes' original
+zero-grace deletion timestamp until it is committed. Never remove it to clear a stuck operation.
+
+The job and periodic sweep resume from `DELETING` rows. They verify the original project, provider, marker,
+Application and credentials before dispatch, and wait through control plane, Machine and worker VM cleanup.
+The portal records release evidence before removing the original marker by UID and revision. A direct read must then
+confirm absence. The final transaction releases the complete set of original worker and service addresses and
+archives the row. A changed allocation generation, missing keeper before receipt, unavailable provider or
+uncertain physical-worker hold blocks completion. Neither a successful enqueue nor the job's age releases a claim.
+This is a portal and VM-worker lifecycle receipt, not physical server retirement or proof of data erasure.
+
 Code: `internal/cloud/kamaji` (config, values builder, Application builder,
 service, sync provider), `internal/cloud/kamajik8s` (minimal management-cluster
 API client), `internal/platform/project/cloud_kamaji.go` (the
