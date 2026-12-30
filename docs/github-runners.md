@@ -81,8 +81,8 @@ permission cannot authorize admission.
 ## Before enabling execution
 
 There is deliberately no operator switch to bypass the unresolved gates.
-After the portal checks the runner grant, the site must independently supply
-`project.RunnerGate` for image, network, provider and scale-set readiness.
+After the portal checks the runner grant, the site gate checks the independent
+source-reviewed site matrix and image pin. The shipped matrix is empty.
 For pool creation, edits, resume and each slot reservation the portal rechecks
 the bound installation owner, requests only a runner-read installation token,
 looks up the group by exact name and reads its [current policy](https://docs.github.com/en/rest/actions/self-hosted-runner-groups#get-a-self-hosted-runner-group-for-an-organization).
@@ -104,8 +104,30 @@ The controller scans bounded pool pages, lets other organizations proceed when
 one installation rate limits, and cancels its passes on shutdown. Pending
 resume and delete appear as `operation` on a pool read; ordinary drain does not
 automatically resume. `PROXCLOUD_GITHUB_RUNNER_CONTROLLER=true` requests the
-controller but does not qualify a site. The binary ships without a default
-runtime or gate, so setting that flag alone leaves VM execution unavailable.
+controller but does not qualify a site. Startup attaches the gate, runner
+address allocator and SDK registrar only when reviewed site data and a reviewed
+image pin exist. Setting the flag alone leaves VM execution unavailable.
+
+The public `internal/platform/project/runner-site-evidence-v1.json` holds only
+approved salted SHA-256 commitments. As a separate operator step, set
+`PROXCLOUD_GITHUB_RUNNER_SITE_FILE` to the absolute path of a private regular
+file readable only by the API user; keep it out of Git and deployment logs.
+The file is read at startup, and each site record needs an independent 256-bit
+random nonce. Its content cannot authorize itself: the runtime compares the
+versioned canonical record commitment against the compiled list before using
+any of its fields. Dates are rechecked even in a process started before expiry.
+Each record binds the provider revision and cluster, the
+exact node and installed Proxmox manager, local store type, full OCI manifest
+digest, pre-publication smoke and published config digests, and dedicated
+`pcrunzon`/`pcrunnet` topology fingerprint. It needs dated, expiring evidence
+for S0, all S1 cases (a)–(l), S2, S3 and S4. An old partial S1 result, fake
+test, public image tag or unverified digest is not approval. The site supplies
+the pre-existing `proxcloud-runners` pool (comment `proxcloud: managed runner VMs`)
+and dedicated SDN objects; qualification never creates or changes them. Provider
+updates, firewall/topology drift and changes to the published template digest
+require review before new work can use them. The template version is the
+12-digit PVE `pc-v-` timestamp, while the managed import retains the full
+14-digit build timestamp and full manifest digest. Live readback is not a packet test.
 
 The stopped, detached linked clone in `proxcloud-runners` is not a job-ready
 guest. Execution still requires an independently qualified site, private image,
