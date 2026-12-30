@@ -1355,6 +1355,7 @@ func run() error {
 		// No independent recovery continuity check is wired. Health and
 		// owned-disk observations alone open no access.
 		vaultJobs = platformlife.NewVaultJobs(platformStore, !cfg.Jobs.MaintenanceOff, log, nil)
+		adminH.SetVaultRegistration(vaultJobs)
 		// Project operations enter the same installation fence as recovery.
 		projectH.SetVaultRuntime(vaultJobs)
 		// What an off of v0.12.0-rc.2 left on the sandbox provider (its dead identity), before any job reads it.

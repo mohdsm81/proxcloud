@@ -174,7 +174,9 @@ type Handler struct {
 	apiBaseURL string
 	// platform is the managed-services platform store (SetPlatform, PROXCLOUD_PLATFORM_ENABLED; nil → its
 	// installation routes answer 404).
-	platform *platformlife.Store
+	platform          *platformlife.Store
+	vaultRegistration vaultRegistrationEvidence
+	vaultSpace        platformlife.VaultOnboardingSpace
 	// platformFunctionsExist reports whether a sandbox provider holds a function record (SetPlatformFunctions; nil =
 	// no read: functions a run built are then not switched off).
 	platformFunctionsExist func(ctx context.Context, providerID string) (bool, error)
