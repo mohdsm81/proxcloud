@@ -98,7 +98,14 @@ func (s *Service) DeleteDatabaseRow(ctx context.Context, projectID string, row *
 	if a != nil && (a.Target != s.target() || a.ArgoNamespace != s.cfg.ArgoNamespace || a.ApplicationUID == "" || a.MarkerUID == "") {
 		return cloud.ErrDatabaseRegistration
 	}
-	return s.deleteDatabase(ctx, projectID, row.ExternalID, row.ID, a)
+	if a != nil {
+		// The durable sweep owns an existing operation.
+		if row.DatabaseMeter != nil {
+			return nil
+		}
+		return s.startRegisteredDelete(ctx, *a)
+	}
+	return s.deleteDatabase(ctx, projectID, row.ExternalID, row.ID)
 }
 
 func (s *Service) bindCleanup(ctx context.Context, projectID, dbID, rowID string, app map[string]any) (*cloud.DatabaseCleanup, string, error) {

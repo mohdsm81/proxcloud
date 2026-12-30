@@ -207,6 +207,11 @@ func (r *Repo) upsert(ctx context.Context, res *CloudResource, merge func(cached
 				return err
 			}
 		} else {
+			if retired, err := r.retiredDatabase(tc, res); err != nil {
+				return err
+			} else if retired {
+				return ErrDatabaseRegistration
+			}
 			if res.CreatedAt != nil {
 				doc["createdAt"] = res.CreatedAt
 			}
@@ -762,7 +767,6 @@ func (r *Repo) archive(ctx context.Context, res *CloudResource, now time.Time, s
 		return errors.New("cloud: migration handover is not confirmed")
 	}
 	var binding *DatabaseCleanup
-	var registration *DatabaseRegistration
 	if res.Type == TypeDatabaseCluster {
 		var row databaseRow
 		found, err := r.resources.GetForUpdate(ctx, res.ID, &row)
@@ -770,10 +774,10 @@ func (r *Repo) archive(ctx context.Context, res *CloudResource, now time.Time, s
 			return err
 		}
 		if found && row.Registration != nil {
-			if row.Binding == nil {
-				return ErrDatabaseRegistration
+			if row.DatabaseMeter != nil {
+				return ErrDatabaseDeleting
 			}
-			registration = row.Registration
+			return ErrDatabaseRegistration
 		}
 		if found && row.Binding != nil {
 			if !row.Binding.matches(res) || !row.Binding.matches(&row.CloudResource) {
@@ -795,7 +799,7 @@ func (r *Repo) archive(ctx context.Context, res *CloudResource, now time.Time, s
 	}
 	h := historyOf(res, now)
 	h.SourceSnapshotHash = hash
-	_, err = r.history.InsertOne(ctx, databaseArchive{History: h, Binding: binding, Registration: registration})
+	_, err = r.history.InsertOne(ctx, databaseArchive{History: h, Binding: binding})
 	return err
 }
 
@@ -811,6 +815,7 @@ func historyOf(res *CloudResource, deletedAt time.Time) History {
 		ExternalID:      res.ExternalID,
 		ProjectID:       res.ProjectID,
 		DeletedAt:       &deletedAt,
+		DatabaseMeter:   res.DatabaseMeter,
 	}
 }
 
