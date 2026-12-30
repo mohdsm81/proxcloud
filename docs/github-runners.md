@@ -40,7 +40,7 @@ IDs, project network overrides and VM identities.
 | `POST /{pool}/resume` | In a qualified runtime, returns 202 and queues resume for a paused, empty pool. The controller records a new set or revalidates the owned one before activating. |
 | `POST /{pool}/drain` | Stop new reservations; a busy VM keeps its slot until removal is proven. |
 | `DELETE /{pool}` | Requires paused, no live VMs and no outstanding acknowledgement. If a set remains, returns 202; quota is released only after confirmed set removal. |
-| `GET /{pool}/vms` or `GET /{pool}/jobs` | Live slots or the latest 50 job records by VM reservation date. Proven minutes are not an invoice. |
+| `GET /{pool}/vms` or `GET /{pool}/jobs` | Live slots or the latest 50 job records by VM reservation date. `job.start` is the queue assignment time. `provenMinutes` is zero without verified execution evidence; it is not an invoice. |
 
 `GET /api/v1/admin/runners/fleet` requires both `admin:service:read` and
 `admin:cloud_resource:read`. Counts are observations, never admission decisions.
@@ -196,8 +196,15 @@ qualification has been demonstrated by these source and fake-provider tests.
 Keep `timeout-minutes` within `longestMinutes`. The ledger allows 30 minutes
 after that limit and has a separate lifetime from slot reservation of four
 hours idle + one hour contingency + the job limit + 30 minutes. An early site
-cutoff means LOST. Missing GitHub start or finish times and LOST jobs yield
-zero proven minutes. The listener's parsed timestamps are for lifecycle only;
-S1(l) must prove their billing provenance. Disk deltas represent logical VM bytes, not physical
+cutoff means LOST. Missing verified execution clocks and LOST jobs yield
+zero billable minutes. The pinned listener SDK gives `runnerAssignTime`, not
+an independent job start, even in an authenticated `JobStarted` delivery.
+That clock remains for lifecycle only, regardless of site approval. Billing
+would require an independently authenticated terminal job record joined to
+the exact scale set, delivery, runner, repository, run and job. The runner
+App does not have Actions read access, and no such source is configured. Before
+wiring one, review the identity join and validate it in S1(l) on the exact
+approved pin; do not add token permissions or a webhook as a fallback without
+review. No site, image pin, or standby rate was enabled. Disk deltas represent logical VM bytes, not physical
 wear; missing counters are unknown. For live execution today, use separately
 managed runners, for example Actions Runner Controller in your own cluster.

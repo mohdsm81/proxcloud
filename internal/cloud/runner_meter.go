@@ -2,7 +2,10 @@ package cloud
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -12,11 +15,14 @@ import (
 // RunnerJobArchive is written only by the locked runner slot transaction.
 // At is for invoice attribution, never evidence of time spent running.
 type RunnerJobArchive struct {
-	SlotID, PoolID, ProjectID, ServiceID, JobID string
-	RunID                                       int64
-	At, Start, Finish                           time.Time
-	Minutes, VCPUs, RAMMiB                      int
-	Lost, VerifiedStart                         bool
+	SlotID, PoolID, ProjectID, ServiceID, JobID      string
+	RunID                                            int64
+	At, Start, Finish                                time.Time
+	Minutes, VCPUs, RAMMiB                           int
+	Lost, VerifiedStart                              bool
+	ClockID, Conclusion                              string
+	StartDelivery, EndDelivery, RunnerID, ScaleSetID int64
+	RepositoryID                                     int64
 }
 
 func (a RunnerJobArchive) history(profileID string) History {
@@ -26,21 +32,28 @@ func (a RunnerJobArchive) history(profileID string) History {
 			"poolId": a.PoolID, "runId": strconv.FormatInt(a.RunID, 10), "jobId": a.JobID, "billingProfileId": profileID,
 			"start": a.Start.UTC(), "finish": a.Finish.UTC(), "verifiedMinutes": a.Minutes, "evidenceRecordedAt": a.At.UTC(),
 			"vcpus": a.VCPUs, "ramMiB": a.RAMMiB, "lost": a.Lost,
+			"clockId": a.ClockID, "conclusion": a.Conclusion,
+			"startDelivery": strconv.FormatInt(a.StartDelivery, 10), "endDelivery": strconv.FormatInt(a.EndDelivery, 10),
+			"runnerId": strconv.FormatInt(a.RunnerID, 10), "scaleSetId": strconv.FormatInt(a.ScaleSetID, 10),
+			"repositoryId": strconv.FormatInt(a.RepositoryID, 10),
 		}}
 }
 
 // RecordRunnerJob archives a slot once. A zero may be corrected once without
 // rewriting its invoice month; LOST stays terminal. The deterministic key and
 // row lock make replay/update independent of a process or the GitHub cursor.
-func (r *Repo) RecordRunnerJob(ctx context.Context, a RunnerJobArchive) error {
+// Return only minutes actually recorded by this call. A rejected duplicate
+// or an ineligible correction must not publish a positive total on the VM.
+func (r *Repo) RecordRunnerJob(ctx context.Context, a RunnerJobArchive) (int, error) {
 	if a.SlotID == "" || a.PoolID == "" || a.ProjectID == "" || a.ServiceID == "" || a.JobID == "" || a.RunID <= 0 || a.At.IsZero() {
-		return errors.New("invalid runner archive identity")
+		return 0, errors.New("invalid runner archive identity")
 	}
-	if a.Minutes < 0 || a.Minutes > 7230 || a.Minutes > 0 && (!a.VerifiedStart || a.Lost || a.Start.IsZero() || a.Finish.Before(a.Start) || a.Finish.After(a.At) || a.VCPUs < 1 || a.VCPUs > 1024 || a.RAMMiB < 1 || a.RAMMiB > 1<<24) {
-		return errors.New("invalid runner archive total")
+	if a.Minutes < 0 || a.Minutes > 7230 || a.Minutes > 0 && (!a.VerifiedStart || a.Lost || a.Start.IsZero() || a.Finish.Before(a.Start) || a.Finish.After(a.At) || a.VCPUs < 1 || a.VCPUs > 1024 || a.RAMMiB < 1 || a.RAMMiB > 1<<24 || !a.clockValid()) {
+		return 0, errors.New("invalid runner archive total")
 	}
 	h := a.history("")
-	return r.db.WithTx(ctx, func(tc context.Context) error {
+	recorded := 0
+	err := r.db.WithTx(ctx, func(tc context.Context) error {
 		if err := r.db.LockXact(tc, h.ID); err != nil {
 			return err
 		}
@@ -57,16 +70,41 @@ func (r *Repo) RecordRunnerJob(ctx context.Context, a RunnerJobArchive) error {
 					return err
 				}
 			}
+			if a.Minutes > 0 {
+				ok, err := r.claimRunnerClock(tc, a)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					profileID = ""
+					a.Minutes = 0 // another slot already owns this job or registration
+				}
+			}
 			_, err = r.history.InsertOne(tc, a.history(profileID))
+			recorded = a.Minutes
 			return err
 		}
 		next, err := a.correct(old)
 		if err != nil || next == nil {
 			return err
 		}
-		_, err = r.history.Replace(tc, h.ID, next)
+		if a.Minutes > 0 {
+			ok, err := r.claimRunnerClock(tc, a)
+			if err != nil || !ok {
+				return err
+			}
+		}
+		saved, err := r.history.Replace(tc, h.ID, next)
+		if err == nil && !saved {
+			return errors.New("runner history disappeared during correction")
+		}
+		recorded = a.Minutes
 		return err
 	})
+	if err != nil {
+		return 0, err
+	}
+	return recorded, nil
 }
 
 func (a RunnerJobArchive) correct(old History) (*History, error) {
@@ -76,7 +114,7 @@ func (a RunnerJobArchive) correct(old History) (*History, error) {
 		return nil, errors.New("runner archive identity conflict")
 	}
 	if old.Data["poolId"] != a.PoolID || old.Data["runId"] != h.Data["runId"] || old.Data["jobId"] != a.JobID ||
-		old.Data["start"] != a.Start.UTC().Format(time.RFC3339Nano) || old.Data["vcpus"] != float64(a.VCPUs) || old.Data["ramMiB"] != float64(a.RAMMiB) {
+		old.Data["vcpus"] != float64(a.VCPUs) || old.Data["ramMiB"] != float64(a.RAMMiB) {
 		return nil, errors.New("runner archive generation conflict")
 	}
 	lost, ok := old.Data["lost"].(bool)
@@ -84,11 +122,62 @@ func (a RunnerJobArchive) correct(old History) (*History, error) {
 	if !ok || !numeric || lost || previous != 0 || a.Minutes == 0 && !a.Lost {
 		return nil, nil
 	}
+	if a.Minutes > 0 && (!a.clockValid() || old.Data["clockId"] != a.ClockID || old.Data["startDelivery"] != h.Data["startDelivery"] ||
+		old.Data["runnerId"] != h.Data["runnerId"] || old.Data["scaleSetId"] != h.Data["scaleSetId"]) {
+		return nil, nil // old lifecycle-only history is never upgraded into a charge
+	}
 	if a.At.Before(*old.DeletedAt) {
 		return nil, errors.New("runner correction precedes archive")
 	}
 	h.DeletedAt = old.DeletedAt
 	return &h, nil
+}
+
+func (a RunnerJobArchive) clockValid() bool {
+	digest, err := hex.DecodeString(a.ClockID)
+	return err == nil && len(digest) == 32 && a.StartDelivery > 0 && a.EndDelivery >= a.StartDelivery && a.RepositoryID > 0 && a.RunnerID > 0 && a.ScaleSetID > 0 &&
+		(a.Conclusion == "succeeded" || a.Conclusion == "failed")
+}
+
+// Claim both identities in the archive transaction, across pools, payers,
+// and invoice cycles. A registration is one-job-only; never bill a second
+// interval on it, overlapping or not. GitHub repository scope separates jobs
+// that share display names or a runner request ID of zero.
+func (a RunnerJobArchive) clockClaims() [2]string {
+	job := fmt.Sprintf("runner-clock-job:%x", sha256.Sum256(fmt.Appendf(nil, "%d\x00%d\x00%s", a.RepositoryID, a.RunID, a.JobID)))
+	runner := fmt.Sprintf("runner-clock-runner:%d", a.RunnerID)
+	return [2]string{job, runner}
+}
+
+func (r *Repo) claimRunnerClock(ctx context.Context, a RunnerJobArchive) (bool, error) {
+	// Serialize the uncommon final-record path, including multi-job delivery
+	// batches whose key order could otherwise deadlock across different pools.
+	if err := r.db.LockXact(ctx, "runner-usage-clock-claims"); err != nil {
+		return false, err
+	}
+	claims, keys := r.db.C("runnerUsageClaim"), a.clockClaims()
+	return claimRunnerClockKeys(keys, a.SlotID, func(key string) (string, bool, error) {
+		var old struct {
+			Slot string `json:"slot"`
+		}
+		ok, err := claims.Get(ctx, key, &old)
+		return old.Slot, ok, err
+	}, func(key, slot string) error { return claims.Upsert(ctx, key, pgdoc.M{"slot": slot}) })
+}
+
+func claimRunnerClockKeys(keys [2]string, slot string, get func(string) (string, bool, error), put func(string, string) error) (bool, error) {
+	for _, key := range keys {
+		owner, ok, err := get(key)
+		if err != nil || ok && owner != slot {
+			return false, err
+		}
+	}
+	for _, key := range keys {
+		if err := put(key, slot); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // runnerPayer is a snapshot at the first archive, not a lookup at replay:
