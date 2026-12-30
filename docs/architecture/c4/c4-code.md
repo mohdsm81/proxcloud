@@ -1187,6 +1187,12 @@ flowchart TB
 
 ## Sequence (a): create server
 
+The caller-scoped `cloudIdempotency` row is claimed before dispatch. The server and disk import queues bind it
+in the same transaction as the BUILD row and job. Other creates settle conditionally by attempt ID; an unknown
+result holds the key even after the in-progress deadline. Each handler marks dispatch after validation;
+only a proven first-write firewall refusal can undo that mark, never a response header. `cloudCreateLookup` reads the key and verifies
+the project row without provider refresh. It returns identifiers and state only. The access log redacts the key.
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -1258,7 +1264,7 @@ sequenceDiagram
   PS->>PVE: SecureVM: ipfilter-net0, firewall options
   alt grow or firewall step failed
     PS->>PVE: destroy VM
-    PS-->>J: error: the row shows ERROR with the reason, the reservation goes, the Idempotency-Key is freed, the job is dead
+    PS-->>J: error: the row shows ERROR; the key stays uncertain unless no effect was possible; the job is dead
   end
   PS->>J: StillWanted: the project's gate read again (deleting, suspended, gone)
   alt refused

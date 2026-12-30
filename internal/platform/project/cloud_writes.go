@@ -644,6 +644,8 @@ func (h *Handler) cloudCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	attempt := &createAttempt{}
+	r = r.WithContext(context.WithValue(r.Context(), createAttemptKey{}, attempt))
 	finish, handled := h.idempotentCreate(w, r, proj, head)
 	if handled {
 		return
@@ -728,6 +730,7 @@ func (h *Handler) cloudCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Each create handler marks its first possible write after preflight.
 	switch {
 	case es.IsSandbox():
 		h.sandboxCreate(w, r, u, proj, es, req)
@@ -765,6 +768,7 @@ func (h *Handler) cloudCreate(w http.ResponseWriter, r *http.Request) {
 	if uid == "" {
 		uid = u.Sub
 	}
+	attempt.dispatched = true
 	cr, err := ws.Create(r.Context(), svcID, region, proj.ID, uid, req)
 	if err != nil {
 		// The ceph-s3 bucket namespace is GLOBAL (no RGW tenants — see client.ObjectStoreConfig), so a name may

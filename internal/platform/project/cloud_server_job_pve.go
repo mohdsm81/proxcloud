@@ -20,7 +20,7 @@ package project
 // A clone or a server that is locked, or whose node is down, is waited for (Defer), up to serverJobGiveUp.
 //
 // At the end the row moves to the vmid and takes the server's data. A build that fails leaves the row in ERROR with
-// what went wrong, frees the create's Idempotency-Key as a failed request does, and is not retried. Either way the
+// what went wrong, frees the key only on a known pre-effect failure, and is not retried. Either way the
 // reservation is released, the create's audit event is written (CLOUD_RESOURCE_CREATE: SUCCESS under the vmid, or
 // FAILURE with the reason) and the job ends. A job that died without ending (its last run's process stopped) is ended
 // the same way by the runner's dead-job pass (CleanupDead).
@@ -149,6 +149,7 @@ func (h *Handler) pveQueueServer(ctx context.Context, u *user.User, proj *Projec
 	if err != nil {
 		return nil, err
 	}
+	markCreateDispatch(ctx, es.ID, cloud.TypeServer, "")
 	row, err := h.pveEnqueueServer(ctx, proj, es, plan)
 	if err != nil {
 		release()
@@ -232,8 +233,14 @@ func (h *Handler) pveEnqueueServer(ctx context.Context, proj *Project, es *exter
 			}
 		}
 		_, err = h.serverBuilds.InsertOne(tc, build)
-		return err
+		if err != nil {
+			return err
+		}
+		return h.bindQueuedCreate(tc, saved, jobID, now)
 	})
+	if a, _ := ctx.Value(createAttemptKey{}).(*createAttempt); err == nil && a != nil {
+		a.queued = true
+	}
 	return saved, err
 }
 
@@ -446,8 +453,8 @@ func (r *ServerJobRunner) RunOnce(ctx context.Context) (did bool, err error) {
 
 // CleanupDead ends one create whose job died before it ended the create: its last run's process stopped, so the job
 // went dead with lease_expired and nothing released what the create held. Under a new lease (durablejobs.ClaimDead)
-// it does what a failed build does: the row shows ERROR, the reservation and the record go, the Idempotency-Key is
-// free, and the job is dead with cleaned_up. What a run left in the cluster is the sync's: a clone under a build name
+// it does what a failed build does: the row shows ERROR, the reservation and the record go, and the key stays held
+// if a clone might have started. What a run left in the cluster is the sync's: a clone under a build name
 // is removed once it is older than any create (pve.RemoveStaleBuilds), a server that already had its name is adopted.
 // did reports whether a create was ended.
 func (r *ServerJobRunner) CleanupDead(ctx context.Context) (did bool, err error) {
@@ -812,8 +819,21 @@ func (h *Handler) finishServerJob(ctx context.Context, jobs *durablejobs.Store, 
 	return jobs.Complete(ctx, j, nil)
 }
 
-// failServerJob ends a create that did not make its server: its row shows ERROR and fault (row nil or fault "":
-// nothing to show), the reservation, the record and the Idempotency-Key go with it, the create's FAILURE event is
+// A crash after dispatch, a busy clone or a failed readback cannot prove that
+// no VM exists. Only a known refusal before clone can release the create key.
+func serverCreateUncertain(b *pveServerBuild, code string) bool {
+	if b == nil || b.Publishing || b.VMID != 0 {
+		return true
+	}
+	switch code {
+	case "image_gone", "project_refused", "gpu_set_apart":
+		return false
+	}
+	return b.BuildName != ""
+}
+
+// failServerJob ends an unsuccessful create: its row shows ERROR and fault (row nil or fault "":
+// nothing to show), its key is settled according to dispatch evidence, the create's FAILURE event is
 // written, and the job is dead with code. The row is written by its id, while it still has its build name: an
 // updatedAt the request's process stamped ahead of this one's clock must not keep it in BUILD.
 func (h *Handler) failServerJob(ctx context.Context, jobs *durablejobs.Store, j *durablejobs.Job, b *pveServerBuild, row *cloud.CloudResource, fault, code string) error {
@@ -823,14 +843,23 @@ func (h *Handler) failServerJob(ctx context.Context, jobs *durablejobs.Store, j 
 			return err
 		}
 	}
+	uncertain := serverCreateUncertain(b, code)
 	if err := jobs.Checkpoint(ctx, j, func(tc context.Context) error {
 		if row != nil && fault != "" && b != nil {
-			if _, err := h.cloud.SetPendingData(tc, row, pendingServerData(b.Plan.Req, "ERROR", fault), time.Now().UTC()); err != nil {
+			data := pendingServerData(b.Plan.Req, "ERROR", fault)
+			if uncertain {
+				data["createUncertain"] = true
+			}
+			if _, err := h.cloud.SetPendingData(tc, row, data, time.Now().UTC()); err != nil {
 				return err
 			}
 		}
 		if h.idempotency != nil {
-			if _, err := h.idempotency.DeleteMany(tc, pgdoc.M{"jobId": j.ID}); err != nil {
+			if uncertain {
+				if _, err := h.idempotency.SetFields(tc, pgdoc.M{"jobId": j.ID}, pgdoc.M{"state": idempotencyStateUncertain}, []string{"expiresAt"}); err != nil {
+					return err
+				}
+			} else if _, err := h.idempotency.DeleteMany(tc, pgdoc.M{"jobId": j.ID}); err != nil {
 				return err
 			}
 		}
