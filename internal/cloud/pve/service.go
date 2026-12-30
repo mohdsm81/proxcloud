@@ -33,6 +33,9 @@ type Service struct {
 	// UploadHold refuses provider uploads while a journalled ISO copy may still
 	// occupy PVE's spool disk after the upload lease has gone away.
 	UploadHold func(context.Context) error
+	Media      MediaLibrary
+	MediaStore string
+	MediaOpen  func(context.Context) bool
 	// HolderOperations is mandatory in cmd/api; nil retains standalone tool compatibility.
 	HolderOperations HolderOperationStore
 	HolderBudgets    HolderBudgets
@@ -344,6 +347,7 @@ func ServerData(r ClusterResource, addresses map[string]any, gpuSpecs map[string
 	if imageSlug != "" {
 		server["image"] = map[string]any{"id": imageSlug}
 	}
+	mediaServerData(server, r)
 	if lb := LBOfTags(r.Tags); lb != "" {
 		server["loadBalancerId"] = lb
 	}

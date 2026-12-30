@@ -1,0 +1,185 @@
+package project
+
+import (
+	"context"
+	"math"
+	"slices"
+
+	"github.com/mutex-solutions/proxcloud/internal/cloud"
+	"github.com/mutex-solutions/proxcloud/internal/cloud/pve"
+	"github.com/mutex-solutions/proxcloud/internal/pgdoc"
+	"github.com/mutex-solutions/proxcloud/internal/platform/externalservice"
+	"github.com/mutex-solutions/proxcloud/pkg/httpx"
+)
+
+func parseMediaInstall(data map[string]any) (*pve.MediaInstall, *httpx.HTTPError) {
+	if _, requested := data["source"]; !requested {
+		return nil, nil
+	}
+	for _, key := range []string{"imageId", "import", "adminPass", "adminUser", "keyName", "userData", "metadata", "password", "sshKeys"} {
+		if _, set := data[key]; set {
+			return nil, httpx.BadRequest("An ISO installation cannot include an image, import or cloud-init settings")
+		}
+	}
+	src, _ := data["source"].(map[string]any)
+	hw, _ := data["hardware"].(map[string]any)
+	bad := httpx.BadRequest("Choose ISO media by ID, BIOS hardware and a positive rootVolume.sizeGiB")
+	if src["type"] != "media" || strAny(src["mediaId"]) == "" || hw["profile"] != "bios" {
+		return nil, bad
+	}
+	m := &pve.MediaInstall{Profile: "bios", Discs: []pve.InstallDisc{{ID: strAny(src["mediaId"])}}}
+	if v, ok := src["driversMediaId"]; ok {
+		if strAny(v) == "" || v == src["mediaId"] {
+			return nil, bad
+		}
+		m.Discs = append(m.Discs, pve.InstallDisc{ID: strAny(v)})
+	}
+	if len(src) != len(m.Discs)+1 {
+		return nil, bad
+	}
+	if v, set := hw["compatible"]; set {
+		var ok bool
+		if m.Compatible, ok = v.(bool); !ok || len(hw) != 2 {
+			return nil, bad
+		}
+	} else if len(hw) != 1 {
+		return nil, bad
+	}
+	rv, _ := data["rootVolume"].(map[string]any)
+	size := intAny(rv["sizeGiB"])
+	if size <= 0 || int64(size) > math.MaxInt64>>30 {
+		return nil, bad
+	}
+	if f, ok := rv["sizeGiB"].(float64); ok && float64(size) != f {
+		return nil, bad
+	}
+	return m, nil
+}
+
+func installPlacement(profile externalservice.PVEStorageProfile, caps map[string]pve.StorageCapability, nodes map[string]bool) (pvePlan, *httpx.HTTPError) {
+	pl := pvePlan{allowed: map[string]bool{}, storage: profile.Placement(caps)}
+	if profile.BootDisk() {
+		for node := range pl.storage {
+			if nodes[node] && profile.StorageFor(node) != "" {
+				pl.allowed[node] = true
+			}
+		}
+	}
+	if len(pl.allowed) == 0 {
+		return pl, mediaConflict("Choose a boot disk storage profile available on a qualified ISO node")
+	}
+	return pl, nil
+}
+
+// This only advertises a provider capability. Planning and each job run
+// independently re-check the selected files, node and project membership.
+func (h *Handler) mediaInstallAvailable(ctx context.Context, es *externalservice.ExternalService) bool {
+	if es == nil || es.IsDisabled() || !es.Offered("compute") || !es.Offered(externalservice.OfferServerMedia) || h.pveFor == nil || h.mediaRepo == nil || h.serverJobs == nil || h.pveReservations == nil || h.pveFlavors == nil || h.sdnLock == nil {
+		return false
+	}
+	store, err := es.PVEMediaStore()
+	if err != nil {
+		return false
+	}
+	ps, err := h.pveFor(es)
+	if err != nil || ps == nil || ps.Media == nil || ps.MediaOpen == nil || !ps.MediaOpen(ctx) || ps.MediaStore != store || ps.C.MediaStoreProblem(ctx, store) != "" {
+		return false
+	}
+	checks, err := ps.C.MediaNodes(ctx, store)
+	if err != nil {
+		return false
+	}
+	nodes := map[string]bool{}
+	for _, n := range checks {
+		if n.Node != "" && n.Problem == "" {
+			nodes[n.Node] = true
+		}
+	}
+	if len(nodes) == 0 {
+		return false
+	}
+	caps, err := ps.C.DetectStorage(ctx)
+	if err != nil {
+		return false
+	}
+	for _, profile := range es.PVEStorageProfiles() {
+		if _, err := installPlacement(profile, caps, nodes); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Claim both rows in a stable order inside the job transaction. A failed
+// second claim rolls back the first, the server row and the job together.
+func (h *Handler) claimInstall(ctx context.Context, service string, m *pve.MediaInstall, add bool) error {
+	discs := slices.Clone(m.Discs)
+	if len(discs) == 2 && discs[0].ID > discs[1].ID {
+		discs[0], discs[1] = discs[1], discs[0]
+	}
+	for _, d := range discs {
+		if err := h.mediaRepo.Claim(ctx, service, d.Owner, d.ID, m.ServerID, add); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func needsMediaAdmission(es *externalservice.ExternalService, cr *cloud.CloudResource, action string) bool {
+	srv, _ := cr.Data["server"].(map[string]any)
+	switch action {
+	case "START", "REBOOT", "SOFTREBOOT", "REBOOT_SOFT", "HARDREBOOT", "REBOOT_HARD":
+		return es.PVEMediaSettings().Storage != "" || srv["mediaAttached"] == true
+	}
+	return false
+}
+
+func parseMediaChange(action, server string, data map[string]any) (pve.MediaChange, *httpx.HTTPError) {
+	change := pve.MediaChange{Action: action, ServerID: server}
+	switch action {
+	case "ATTACH_MEDIA":
+		change.Slot, change.MediaID = strAny(data["slot"]), strAny(data["mediaId"])
+		if len(data) != 2 || change.MediaID == "" || change.Slot != "sata4" && change.Slot != "sata5" {
+			return change, httpx.BadRequest("Provide mediaId and slot sata4 or sata5")
+		}
+	case "SET_GUEST_AGENT":
+		var ok bool
+		if change.Installed, ok = data["installed"].(bool); !ok || len(data) != 1 {
+			return change, httpx.BadRequest("Provide installed as true or false")
+		}
+	default:
+		if len(data) != 0 {
+			return change, httpx.BadRequest("This action takes no parameters")
+		}
+	}
+	return change, nil
+}
+
+// After the pool is gone, refuse to drop a claim belonging to a still-live
+// create. Admission takes the project row lock, so teardown closes it first.
+func (h *Handler) releaseProjectDiscs(ctx context.Context, service, project string) error {
+	if h.mediaRepo == nil {
+		return nil
+	}
+	if h.serverBuilds != nil {
+		var builds []pveServerBuild
+		if err := h.serverBuilds.Find(ctx, pgdoc.M{"serviceId": service, "projectId": project}, &builds); err != nil {
+			return err
+		}
+		for _, b := range builds {
+			if b.Plan.Req.Install != nil {
+				return mediaConflict("An ISO installation is still being reconciled")
+			}
+		}
+	}
+	servers, err := h.cloud.FindByServiceProjectAndType(ctx, service, project, cloud.TypeServer)
+	if err != nil {
+		return err
+	}
+	for _, server := range servers {
+		if err := h.mediaRepo.ReleaseExcept(ctx, service, project, server.ID, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

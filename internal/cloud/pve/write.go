@@ -39,22 +39,25 @@ type ServerSpec struct {
 
 // CreateServerReq drives CreateServer.
 type CreateServerReq struct {
-	ProjectID     string
-	Region        string
-	Name          string
-	Spec          ServerSpec
-	TemplateVMID  int
-	TemplateNode  string
-	ImageSlug     string
-	Linked        bool     `json:",omitempty"` // use the template's disk store; never fall back to a full clone
-	Pool          string   `json:",omitempty"` // explicit VM pool; "" = the project's pool
-	TargetNode    string   // scheduler pick; "" = template's node
-	Storage       string   // full-clone target storage; "" = template's
-	Bridge        string   // net0 override ("" = keep the template's NIC as cloned)
-	SSHKeys       string   // authorized_keys content (cloud-init)
-	Password      string   // cloud-init user password
-	RootDiskGiB   int      // ≥ template disk; 0 = flavor DiskGb
-	GPUMappingIDs []string // reserved cluster PCI mappings for Spec.GPUModel, in guest order (nil = no GPU)
+	ProjectID    string
+	Region       string
+	Name         string
+	Spec         ServerSpec
+	TemplateVMID int
+	TemplateNode string
+	ImageSlug    string
+	Install      *MediaInstall `json:",omitempty"`
+	// Publish records the no-destroy boundary before sending a possibly ambiguous rename.
+	Publish       func(context.Context) error `json:"-"`
+	Linked        bool                        `json:",omitempty"` // use the template's disk store; never fall back to a full clone
+	Pool          string                      `json:",omitempty"` // explicit VM pool; "" = the project's pool
+	TargetNode    string                      // scheduler pick; "" = template's node
+	Storage       string                      // full-clone target storage; "" = template's
+	Bridge        string                      // net0 override ("" = keep the template's NIC as cloned)
+	SSHKeys       string                      // authorized_keys content (cloud-init)
+	Password      string                      // cloud-init user password
+	RootDiskGiB   int                         // ≥ template disk; 0 = flavor DiskGb
+	GPUMappingIDs []string                    // reserved cluster PCI mappings for Spec.GPUModel, in guest order (nil = no GPU)
 	// GPU is data.server.gpu of the server's row (GPURow), nil = no GPU.
 	GPU map[string]any
 	// SecurityGroups are firewall group ids the VM references (ServerSecurityGroups
@@ -101,6 +104,13 @@ type CreateServerReq struct {
 // vmTags renders the identity tags for a create/read-back.
 func (r CreateServerReq) vmTags() string {
 	tags := []string{TagManaged, FlavorTag(r.Spec.Slug), ImageTag(r.ImageSlug), ProfileTag(r.Spec.StorageProfile), CreatedTag(r.createdUnix)}
+	if r.Install != nil {
+		tags[2] = mediaServerPrefix + r.Install.ServerID
+		tags = append(tags, mediaAttachedTag)
+		if r.Install.Compatible {
+			tags = append(tags, mediaCompatibleTag)
+		}
+	}
 	if r.Spec.GPUModel != "" && r.Spec.GPUCount > 0 {
 		tags = append(tags, GPUTag(r.Spec.GPUModel, r.Spec.GPUCount))
 	}
@@ -166,7 +176,14 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 			return nil
 		}
 	}
-	vmid, upid, err := s.cloneRetry(ctx, req.TemplateNode, req.TemplateVMID, clone, sourceOK, accepted)
+	var vmid int
+	var upid UPID
+	var err error
+	if req.Install != nil {
+		vmid, upid, err = s.blankInstall(ctx, req, clone)
+	} else {
+		vmid, upid, err = s.cloneRetry(ctx, req.TemplateNode, req.TemplateVMID, clone, sourceOK, accepted)
+	}
 	if err != nil {
 		err = fmt.Errorf("pve create: clone: %w", err)
 		if upid == "" {
@@ -190,6 +207,9 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 		return nil, undo(fmt.Errorf("pve create: read config: %w", err))
 	}
 	uuid = vmConfigUUID(cloned)
+	if req.Install != nil && (cloned.Str("name") != buildName || cloned.Str("digest") == "" || bootSlot(cloned) != req.Install.disk() || cloned.Str("lock") != "") {
+		return nil, &VMLeftError{VMID: vmid, Err: ErrBuildUnproven}
+	}
 	if req.Cloned != nil {
 		if uuid == "" { // PVE gives every clone one; without it the job could not know its server again and would build a second
 			return nil, undo(errors.New("pve create: the clone has no SMBIOS uuid to record"))
@@ -247,7 +267,14 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 		params["cipassword"] = req.Password
 	}
 	if req.Bridge != "" {
-		params["net0"] = "virtio,bridge=" + req.Bridge + ",firewall=1"
+		params["net0"] = MediaNIC(req.vmTags()) + ",bridge=" + req.Bridge + ",firewall=1"
+	}
+	if req.Install != nil {
+		if err := req.SourceOK(ctx); err != nil {
+			return nil, undo(err)
+		}
+		params["digest"] = cloned.Str("digest")
+		req.Install.configure(params)
 	}
 	if req.LoadBalancerID != "" {
 		// No package upgrade at an appliance's first boot (Proxmox's default is on, and its cloud-init then runs apt
@@ -280,7 +307,7 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 	if rootGiB == 0 {
 		rootGiB = req.Spec.DiskGb
 	}
-	if rootGiB > 0 {
+	if rootGiB > 0 && req.Install == nil {
 		if err := s.growRootDisk(ctx, node, vmid, rootGiB); err != nil {
 			return nil, undo(fmt.Errorf("pve create: grow root disk to %d GiB: %w", rootGiB, err))
 		}
@@ -308,7 +335,19 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 
 	// The build is whole: it gets its name. From here the VM is a server, whatever happens to this request; before,
 	// it is RemoveStaleBuilds's.
-	up, err := s.C.SetVMConfig(ctx, node, vmid, map[string]string{"name": req.Name})
+	rename := map[string]string{"name": req.Name}
+	if req.Install != nil {
+		cfg, err := s.VMConfigOf(ctx, node, vmid, uuid)
+		if err != nil || cfg.Str("name") != buildName || cfg.Str("digest") == "" {
+			return nil, &VMLeftError{VMID: vmid, Err: ErrBuildUnproven}
+		}
+		rename["digest"] = cfg.Str("digest")
+		if err := req.Publish(ctx); err != nil {
+			return nil, &VMLeftError{VMID: vmid, Err: err}
+		}
+		undo = func(cause error) error { return &VMLeftError{VMID: vmid, Err: cause} }
+	}
+	up, err := s.C.SetVMConfig(ctx, node, vmid, rename)
 	if err == nil {
 		err = s.C.WaitTask(ctx, up)
 	}
@@ -318,10 +357,14 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerReq) (*cloud
 
 	// A server that does not start is still the server that was asked for: it stays, stopped, and the answer says so.
 	var startErr error
-	if up, serr := s.C.StartVM(ctx, node, vmid); serr != nil {
-		startErr = serr
-	} else {
-		startErr = s.C.WaitTask(ctx, up)
+	if req.Install != nil {
+		startErr = s.installBootOK(ctx, req, node, vmid, uuid)
+	}
+	if startErr == nil {
+		up, startErr = s.C.StartVM(ctx, node, vmid)
+		if startErr == nil {
+			startErr = s.C.WaitTask(ctx, up)
+		}
 	}
 
 	cr, err := s.readBackServer(ctx, node, vmid, req)
@@ -386,10 +429,15 @@ func (s *Service) ResumedServer(ctx context.Context, req CreateServerReq, vmid i
 		}
 		var startErr error
 		if st.Status != "running" && (req.StillWanted == nil || req.StillWanted(ctx) == nil) {
-			if up, err := s.C.StartVM(ctx, r.Node, vmid); err != nil {
+			if req.Install != nil {
+				startErr = s.installBootOK(ctx, req, r.Node, vmid, uuid)
+			}
+			if startErr == nil {
+				up, err := s.C.StartVM(ctx, r.Node, vmid)
 				startErr = err
-			} else {
-				startErr = s.C.WaitTask(ctx, up)
+				if err == nil {
+					startErr = s.C.WaitTask(ctx, up)
+				}
 			}
 		}
 		cr, err := s.readBackServer(ctx, r.Node, vmid, req)
@@ -478,6 +526,8 @@ func (s *Service) undoBuild(ctx context.Context, node string, vmid int, buildNam
 		switch {
 		case err != nil: // gone, or on another node, or not to be read: whose it is cannot be told, so it is not touched
 			return false, s.leftUnlessGone(ctx, vmid, cause)
+		case MediaServerID(cfg.Str("tags")) != "" && cfg.Str("name") != buildName:
+			return false, &VMLeftError{VMID: vmid, Err: cause}
 		case uuid != "" && vmConfigUUID(cfg) == uuid, uuid == "" && cfg.Str("name") == buildName:
 			return true, nil
 		case vmConfigUUID(cfg) == "": // nothing to tell it by, and it can be this create's, named meanwhile
@@ -774,7 +824,7 @@ func (s *Service) ServerAddresses(ctx context.Context, r ClusterResource) map[st
 		public[addr] = key != "net0"
 	}
 	var addrs []any
-	if r.Status == "running" && LBOfTags(r.Tags) == "" {
+	if r.Status == "running" && LBOfTags(r.Tags) == "" && (MediaServerID(r.Tags) == "" || HasTag(r.Tags, mediaAgentTag)) {
 		if ifaces, err := s.C.AgentNetworkInterfaces(ctx, r.Node, r.VMID); err == nil {
 			if private, ok := AgentAddresses(ifaces)["private"].([]any); ok {
 				addrs = private
@@ -939,6 +989,11 @@ func (s *Service) PowerAction(ctx context.Context, projectID, externalID, verb s
 	}
 	running := vm.Status == "running"
 	var up UPID
+	if verb != "STOP" && verb != "SHUTDOWN" && verb != "SHUTOFF" && !(verb == "START" && running) {
+		if err := s.beforeMediaStart(ctx, projectID, vm, false); err != nil {
+			return "", err
+		}
+	}
 	switch verb {
 	case "START":
 		if running {
@@ -1152,6 +1207,9 @@ func (s *Service) ResizeServer(ctx context.Context, projectID, externalID string
 		return fmt.Errorf("pve resize: configure: %w", err)
 	}
 	if wasRunning {
+		if err := s.beforeMediaStart(ctx, projectID, vm, false); err != nil {
+			return err
+		}
 		up, err := s.C.StartVM(ctx, vm.Node, vm.VMID)
 		if err == nil {
 			err = s.C.WaitTask(ctx, up)
@@ -1233,6 +1291,9 @@ func (s *Service) CreateImage(ctx context.Context, projectID, serverExtID, name 
 	if err != nil {
 		return 0, err
 	}
+	if err := refuseAttachedMedia(src); err != nil {
+		return 0, err
+	}
 	// Asked right before each clone: the wait for a vmid and an earlier try can take minutes, in which the server can be
 	// deleted and its number become another project's.
 	sourceOK := func(ctx context.Context) error {
@@ -1246,6 +1307,9 @@ func (s *Service) CreateImage(ctx context.Context, projectID, serverExtID, name 
 			}
 			cfg, err := s.C.GetVMConfig(ctx, now.Node, now.VMID)
 			if err != nil {
+				return err
+			}
+			if err := refuseAttachedMedia(cfg); err != nil {
 				return err
 			}
 			if configsOfOneVM(cfg, src) {
@@ -1389,6 +1453,9 @@ func (s *Service) SetPassword(ctx context.Context, projectID, externalID, userna
 	}
 	if vm.Status != "running" {
 		return conflictf("Start server %s to set a password: the guest agent does it", vm.Name)
+	}
+	if MediaServerID(vm.Tags) != "" && !HasTag(vm.Tags, mediaAgentTag) {
+		return conflictf("Install and enable the guest agent or use the console")
 	}
 	err = s.C.AgentSetUserPassword(ctx, vm.Node, vm.VMID, username, password)
 	if IsForbidden(err) {
