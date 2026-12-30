@@ -223,7 +223,6 @@ func (s *Service) chargeBillingResource(
 	if err != nil {
 		return err
 	}
-	planIDs, includePublic := pricePlanConfig(profile)
 	// A free flavor may use a different interval unit than the paid flavor.
 	units := intervalUnits
 	if timeUnit == pricing.TimeUnitMonth {
@@ -241,7 +240,7 @@ func (s *Service) chargeBillingResource(
 		if !active && len(resources) == 0 {
 			continue
 		}
-		plans, rules, err := s.d.Pricing.ChargeRules(ctx, planIDs, includePublic, es.ID, units...)
+		plans, rules, err := s.chargeRules(ctx, profile, es.ID, cycleStart, units...)
 		if err != nil {
 			return err
 		}
@@ -520,6 +519,42 @@ func pricePlanConfig(p *billing.BillingProfile) (ids []string, includePublic boo
 		return nil, false
 	}
 	return p.PricePlanConfig.PricePlanIDs, p.PricePlanConfig.IncludePublicPricePlans
+}
+
+// Attach only server-recorded starts. A rule added to a continuously selected plan may still
+// catch up missed units; a newly selected plan cannot. Bill-wide adjustments keep their own policy.
+func (s *Service) chargeRules(ctx context.Context, profile *billing.BillingProfile, service string, cycleStart time.Time, units ...string) ([]pricing.PricePlan, []pricing.PricePlanRule, error) {
+	ids, public := pricePlanConfig(profile)
+	plans, rules, err := s.d.Pricing.ChargeRules(ctx, ids, public, service, units...)
+	if err != nil {
+		return nil, nil, err
+	}
+	setAssignmentStarts(profile.PricePlanConfig, plans, rules, cycleStart)
+	return plans, rules, nil
+}
+
+func setAssignmentStarts(cfg *billing.PricePlanConfiguration, plans []pricing.PricePlan, rules []pricing.PricePlanRule, cycleStart time.Time) {
+	starts := map[string]time.Time{}
+	for _, plan := range plans {
+		from := plan.ActiveSince
+		if cfg != nil {
+			var start time.Time
+			if plan.AccessMode == pricing.AccessScoped {
+				start = cfg.AssignedSince[plan.ID]
+			} else if cfg.PublicSince != nil {
+				start = *cfg.PublicSince
+			}
+			if start.After(from) {
+				from = start
+			}
+		}
+		if from.After(cycleStart) {
+			starts[plan.ID] = from
+		}
+	}
+	for i := range rules {
+		rules[i].AssignedSince = starts[rules[i].PricePlanID]
+	}
 }
 
 // monthBounds returns [first-of-month 00:00, first-of-next-month 00:00) in UTC — the billing

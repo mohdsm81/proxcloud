@@ -392,9 +392,6 @@ func (req billingProfileUpdateReq) setMap() (pgdoc.M, error) {
 	if req.Currency != nil {
 		d["currency"] = *req.Currency
 	}
-	if req.PricePlanConfig != nil {
-		d["pricePlanConfig"] = req.PricePlanConfig
-	}
 	if req.PaymentMode != nil {
 		mode := billing.ValidPaymentMode(*req.PaymentMode)
 		if mode == "" {
@@ -423,7 +420,16 @@ func (h *Handler) billingProfileUpdate(w http.ResponseWriter, r *http.Request) {
 	var existing pgdoc.M
 	save := func(ctx context.Context) error {
 		var err error
-		existing, err = h.repo.BillingProfileByIDRaw(ctx, id)
+		if req.PricePlanConfig != nil {
+			// Record the boundary only after an in-flight charge and any row writer have
+			// finished. Waiting for either lock after taking the timestamp could backdate it.
+			if err := h.repo.db.LockXact(ctx, pricing.ProfileLockKey(id)); err != nil {
+				return err
+			}
+			_, err = h.repo.c(billingProfileCollection).GetForUpdate(ctx, id, &existing)
+		} else {
+			existing, err = h.repo.BillingProfileByIDRaw(ctx, id)
+		}
 		if err != nil {
 			return err
 		}
@@ -437,8 +443,15 @@ func (h *Handler) billingProfileUpdate(w http.ResponseWriter, r *http.Request) {
 		if req.PricePlanConfig != nil {
 			// A plan may have changed since the picker opened. Only check new IDs: old assignments
 			// must still be removable one at a time, even if the plans no longer exist.
-			cfg, _ := existing["pricePlanConfig"].(map[string]any)
-			assigned := stringSlice(cfg["pricePlanIds"])
+			var old billing.PricePlanConfiguration
+			raw, err := json.Marshal(existing["pricePlanConfig"])
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(raw, &old); err != nil {
+				return err
+			}
+			assigned := old.PricePlanIDs
 			for _, planID := range req.PricePlanConfig.PricePlanIDs {
 				if slices.Contains(assigned, planID) {
 					continue
@@ -451,6 +464,7 @@ func (h *Handler) billingProfileUpdate(w http.ResponseWriter, r *http.Request) {
 					return httpx.NewError(http.StatusConflict, http.StatusConflict, "Only enabled scoped price plans can be assigned. Refresh the list and try again.")
 				}
 			}
+			set["pricePlanConfig"] = old.AssignPlans(req.PricePlanConfig.PricePlanIDs, req.PricePlanConfig.IncludePublicPricePlans, time.Now())
 		}
 		maps.Copy(existing, set)
 		_, err = h.repo.SetFields(ctx, billingProfileCollection, id, set)

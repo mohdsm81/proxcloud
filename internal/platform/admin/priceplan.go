@@ -29,6 +29,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -150,7 +151,7 @@ func (h *Handler) pricePlanUpdate(w http.ResponseWriter, r *http.Request) {
 	var before, existing pgdoc.M
 	err := h.pricePlanWrite(r.Context(), func(ctx context.Context) error {
 		var err error
-		before, err = h.repo.PricePlanByID(ctx, id)
+		_, err = h.repo.c(pricePlanCollection).GetForUpdate(ctx, id, &before)
 		if err != nil {
 			return err
 		}
@@ -165,6 +166,9 @@ func (h *Handler) pricePlanUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		disabling := before["enabled"] == true && !req.Enabled
 		publishing := before["accessMode"] != pricing.AccessPublic && existing["accessMode"] == pricing.AccessPublic
+		if req.Enabled && (before["enabled"] != true || before["accessMode"] != existing["accessMode"]) {
+			existing["activeSince"] = time.Now().UTC()
+		}
 		if disabling || publishing {
 			if err := h.checkPlanAssignments(ctx, id, req.Confirm); err != nil {
 				return err
