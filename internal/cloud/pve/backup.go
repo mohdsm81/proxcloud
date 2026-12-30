@@ -679,12 +679,14 @@ func (s *Service) DeleteServerBackups(ctx context.Context, projectID, externalID
 	return nil
 }
 
-// RetireServer deletes a server for good, in the one order that loses nothing on a refusal. It lists the backups first: a
+// RetireServer deletes a server for good. It lists the backups first: a
 // store that cannot answer would refuse further on, with the server already stopped and its volumes on the holder, and now
-// it refuses with nothing changed. Protection next, waiting for pvesr to remove the replica: HA would restart the VM, and a
-// replicated disk cannot leave it. Then the volumes that outlive it; if one cannot move the server stays, and its data with it. Then a hard stop, which must work: the
+// it refuses with nothing changed. When keeping volumes, verify their roles before removing protection. Then wait for
+// pvesr to remove the replica: HA would restart the VM, and a replicated disk cannot leave it. Check the volume roles
+// again before moving them; if one cannot move the server stays, and its data with it. Then a hard stop, which must work: the
 // destroy refuses a running VM. Its backups next, since nothing brings one back, and they cannot wait for the destroy (see
-// DeleteServerBackups). backupStore "" = the provider keeps no backups. It answers the volumes it kept, and that list
+// DeleteServerBackups). When keeping volumes, refuse the final destroy if a data disk remains in the VM config or the boot
+// disk is no longer the original one. backupStore "" = the provider keeps no backups. It answers the volumes it kept, and that list
 // counts with an error too: they are on the holder whether or not the server went (see KeepServerVolumes).
 // ponytail: a tenant's backup or snapshot that takes the VM's lock between DeleteServerBackups' check and the destroy still
 // leaves the server standing, stopped, with its backups gone, and a retried delete finishes it. A portal-side lock across
@@ -699,15 +701,46 @@ func (s *Service) RetireServer(ctx context.Context, projectID, externalID, backu
 		}
 		defer release()
 	}
-	if backupStore != "" {
+	var expected map[string]bool
+	if backupStore != "" || keepVolumes {
 		vm, err := s.ResolveVM(ctx, projectID, externalID)
 		if err != nil {
 			return nil, err
 		}
-		if vm != nil { // a VM already gone has no archive the token could reach
+		if vm == nil && keepVolumes {
+			// ResolveVM records absence in the operation's binding. Do not
+			// turn an earlier proven VM into a success based on the same
+			// filtered list. A fresh retry can confirm an initially absent VM.
+			vmid, _ := strconv.Atoi(externalID) // ResolveVM already accepted this ID.
+			if b := boundTo(ctx, vmid); b != nil && b.seen {
+				return nil, conflictf("The server disappeared from the VM list while preparing to keep its volumes. Reload the page and try again")
+			}
+			// For a request that started without proof of a VM, require
+			// two absent reads and refuse a VM that appears between them.
+			vm, err = s.ResolveVM(ctx, projectID, externalID)
+			if err != nil || vm == nil {
+				return nil, err
+			}
+			return nil, conflictf("The server disappeared from the VM list while preparing to keep its volumes. Reload the page and try again")
+		}
+		if vm != nil && backupStore != "" { // an absent VM has no archive the token could reach
 			if _, err := s.C.StorageContents(ctx, vm.Node, backupStore, "backup", vm.VMID); err != nil {
 				return nil, fmt.Errorf("list the server's backups: %w", backupDenied(err, backupStore))
 			}
+		}
+		if keepVolumes {
+			cfg, err := s.C.GetVMConfig(ctx, vm.Node, vm.VMID)
+			if err == nil {
+				err = sameVM(ctx, vm, cfg)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("keep the server's volumes: %w", err)
+			}
+			disks, err := verifiedKeepServerDisks(vm, cfg)
+			if err != nil {
+				return nil, fmt.Errorf("keep the server's volumes: %w", err)
+			}
+			expected = keepDiskRoles(disks)
 		}
 	}
 	if err := s.DisableProtectionAndWait(ctx, projectID, externalID); err != nil {
@@ -716,7 +749,7 @@ func (s *Service) RetireServer(ctx context.Context, projectID, externalID, backu
 	var kept []KeptVolume
 	if keepVolumes {
 		var err error
-		if kept, err = s.KeepServerVolumes(ctx, projectID, externalID); err != nil {
+		if kept, err = s.keepServerVolumes(ctx, projectID, externalID, expected); err != nil {
 			return kept, fmt.Errorf("keep the server's volumes: %w", err)
 		}
 	}
@@ -728,7 +761,7 @@ func (s *Service) RetireServer(ctx context.Context, projectID, externalID, backu
 			return kept, fmt.Errorf("delete the server's backups: %w", err)
 		}
 	}
-	return kept, s.DeleteServer(ctx, projectID, externalID)
+	return kept, s.deleteServer(ctx, projectID, externalID, expected)
 }
 
 // stopForDelete hard-stops a VM and reports any failure. It reads the VM's own status: /cluster/resources lags a stop.

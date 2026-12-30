@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -221,7 +222,7 @@ type KeptVolume struct {
 }
 
 // KeepServerVolumes moves every data volume of a server to its node's holder, attached and detached alike, so the
-// server can be deleted without them. Only the boot disk stays behind. Any failure aborts: the caller must not
+// server can be deleted without them. The boot disk and CD drives stay behind. Any failure aborts: the caller must not
 // delete the server then. PVE reassigns a disk only within a node, which is why the holder is per node.
 // It answers the disks it moved, and that list counts with an error too: those disks are on the holder whatever
 // stopped the rest, so a caller that follows them must not drop it on a failure.
@@ -230,6 +231,10 @@ type KeptVolume struct {
 // operation in this project could see the holder empty and destroy it as the disk lands. That blocks the project's volume
 // changes for those minutes, and only a lost answer from PVE gets there.
 func (s *Service) KeepServerVolumes(ctx context.Context, projectID, externalID string) ([]KeptVolume, error) {
+	return s.keepServerVolumes(ctx, projectID, externalID, nil)
+}
+
+func (s *Service) keepServerVolumes(ctx context.Context, projectID, externalID string, expected map[string]bool) ([]KeptVolume, error) {
 	if s.HolderOperations != nil {
 		var release func()
 		var err error
@@ -240,19 +245,35 @@ func (s *Service) KeepServerVolumes(ctx context.Context, projectID, externalID s
 		defer release()
 	}
 	vm, err := s.ResolveVM(ctx, projectID, externalID)
-	if err != nil || vm == nil {
+	if err != nil {
 		return nil, err
+	}
+	if vm == nil {
+		if expected != nil {
+			return nil, conflictf("The server disappeared from the VM list while preparing to keep its volumes. Reload the page and try again")
+		}
+		return nil, nil
 	}
 	cfg, err := s.C.GetVMConfig(ctx, vm.Node, vm.VMID)
 	if err != nil {
 		return nil, err
 	}
+	if err := sameVM(ctx, vm, cfg); err != nil {
+		return nil, err
+	}
 	if s.HolderOperations != nil && HasTag(cfg.Str("tags"), tagProtected) {
 		return nil, conflictf("Disable protection before keeping this server's volumes")
 	}
+	disks, err := verifiedKeepServerDisks(vm, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && !maps.Equal(expected, keepDiskRoles(disks)) {
+		return nil, conflictf("The server's disk configuration changed while preparing to keep its volumes. Reload the page and try again")
+	}
 	var data []VMDisk
-	for _, d := range ParseDisks(cfg) {
-		if !d.Boot && !strings.Contains(d.VolID, "cloudinit") {
+	for _, d := range disks {
+		if !d.Boot {
 			data = append(data, d)
 		}
 	}
@@ -287,15 +308,22 @@ func (s *Service) KeepServerVolumes(ctx context.Context, projectID, externalID s
 	for _, d := range data {
 		slot := d.Slot
 		if !strings.HasPrefix(slot, "unused") {
-			if err := s.holderConfig(ctx, projectID, vm, nil, slot); err != nil {
+			if err := s.holderKeepDetach(ctx, projectID, vm, slot, d.VolID); err != nil {
 				return kept, err
 			}
 			if cfg, err = s.C.GetVMConfig(ctx, vm.Node, vm.VMID); err != nil {
 				return kept, err
 			}
+			if err := sameVM(ctx, vm, cfg); err != nil {
+				return kept, err
+			}
+			parked, err := keepServerDisks(cfg)
+			if err != nil {
+				return kept, err
+			}
 			slot = ""
-			for _, x := range ParseDisks(cfg) {
-				if x.VolID == d.VolID {
+			for _, x := range parked {
+				if x.VolID == d.VolID && strings.HasPrefix(x.Slot, "unused") {
 					slot = x.Slot
 				}
 			}
@@ -314,11 +342,14 @@ func (s *Service) KeepServerVolumes(ctx context.Context, projectID, externalID s
 			}
 		}
 		if s.HolderOperations != nil {
-			if err := s.holderMove(ctx, projectID, vm, holder, slot, free); err != nil {
+			if err := s.holderKeepMove(ctx, projectID, vm, holder, slot, free, d.VolID); err != nil {
 				return kept, err
 			}
 			kept = append(kept, KeptVolume{VolID: d.VolID, Holder: holder.VMID, Slot: free})
 			continue
+		}
+		if _, err := s.holderKeepProof(ctx, projectID, "move", vm, slot, d.VolID, true); err != nil {
+			return kept, err
 		}
 		up, err := s.C.MoveDisk(ctx, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: holder.VMID, TargetDisk: free})
 		if err != nil {
@@ -332,6 +363,105 @@ func (s *Service) KeepServerVolumes(ctx context.Context, projectID, externalID s
 		kept = append(kept, KeptVolume{VolID: d.VolID, Holder: holder.VMID, Slot: free})
 	}
 	return kept, nil
+}
+
+// keepDiskRoles maps each verified disk's volume ID to its boot flag. Slot
+// numbers and option text can change without changing what must survive.
+func keepDiskRoles(disks []VMDisk) map[string]bool {
+	roles := make(map[string]bool, len(disks))
+	for _, d := range disks {
+		roles[d.VolID] = d.Boot
+	}
+	return roles
+}
+
+func verifiedKeepServerDisks(vm *ClusterResource, cfg VMConfig) ([]VMDisk, error) {
+	disks, err := keepServerDisks(cfg)
+	if err == nil && vm.MaxDisk > 0 && len(disks) == 0 {
+		return nil, fmt.Errorf("pve: vm %d reported disk capacity but its config names no data or boot disk", vm.VMID)
+	}
+	return disks, err
+}
+
+// checkRetainedServerDisks allows only the original boot disk (if any) after the data disks have moved.
+// A new disk promoted to boot must not be destroyed either.
+func checkRetainedServerDisks(vm *ClusterResource, cfg VMConfig, expected map[string]bool) error {
+	disks, err := verifiedKeepServerDisks(vm, cfg)
+	if err != nil {
+		return conflictf("The server's disk configuration could not be verified before deleting it: %v", err)
+	}
+	for _, d := range disks {
+		if !d.Boot || !expected[d.VolID] {
+			return conflictf("The server's disk configuration changed before deleting it. Reload the page and try again")
+		}
+	}
+	for _, boot := range expected {
+		if boot && len(disks) == 0 {
+			return conflictf("The server's boot disk disappeared before deleting it. Reload the page and try again")
+		}
+	}
+	return nil
+}
+
+// keepServerDisks rejects metadata that the shared parser would discard or
+// could interpret inconsistently. Real cloud-init and seed CDs carry the
+// exact media=cdrom option; neither a storage nor a filename makes a CD.
+func keepServerDisks(cfg VMConfig) ([]VMDisk, error) {
+	if len(cfg) == 0 {
+		return nil, fmt.Errorf("pve: VM answered no config; cannot keep server volumes")
+	}
+	for _, field := range []string{"boot", "bootdisk"} {
+		if raw, present := cfg[field]; present {
+			if _, ok := raw.(string); !ok {
+				return nil, fmt.Errorf("pve: invalid %s; cannot keep server volumes", field)
+			}
+		}
+	}
+	seen := make(map[string]string)
+	for slot, value := range cfg {
+		if _, disk := diskSlotPrefix(slot); !disk {
+			continue
+		}
+		raw, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("pve: invalid disk on %s; cannot keep server volumes", slot)
+		}
+		parts := strings.Split(raw, ",")
+		media := ""
+		for _, opt := range parts[1:] {
+			key, value, _ := strings.Cut(opt, "=")
+			if strings.TrimSpace(key) != "media" {
+				continue
+			}
+			if key != "media" || media != "" || (value != "disk" && value != "cdrom") {
+				return nil, fmt.Errorf("pve: ambiguous media on %s; cannot keep server volumes", slot)
+			}
+			media = value
+		}
+		// bootSlot passes over a drive on any occurrence of media=cdrom.
+		// Reject a mismatch with ParseDisks' exact interpretation here.
+		if strings.Contains(raw, "media=cdrom") != (media == "cdrom") {
+			return nil, fmt.Errorf("pve: inconsistent media on %s; cannot keep server volumes", slot)
+		}
+		id := parts[0]
+		store, volume, _ := strings.Cut(id, ":")
+		if media != "cdrom" && (store == "" || volume == "" || strings.ContainsAny(id, " \t\r\n=")) {
+			return nil, fmt.Errorf("pve: unknown disk on %s; cannot keep server volumes", slot)
+		}
+		// PVE uses exactly storage:cloudinit as a creation marker, and
+		// storage:iso/… names ISO content. Without a media option neither
+		// is a positively identified disk. Arbitrary names are not markers.
+		if media == "" && (volume == "cloudinit" || strings.HasPrefix(volume, "iso/")) {
+			return nil, fmt.Errorf("pve: ambiguous media on %s; cannot keep server volumes", slot)
+		}
+		if store != "" && volume != "" {
+			if other, ok := seen[id]; ok {
+				return nil, fmt.Errorf("pve: disk reference repeated on %s and %s; cannot keep server volumes", slot, other)
+			}
+			seen[id] = slot
+		}
+	}
+	return ParseDisks(cfg), nil
 }
 
 // dropEmptyHolder removes a holder with no disk left. Best effort: an empty holder costs nothing but a vmid, and
@@ -352,7 +482,7 @@ func (s *Service) dropEmptyHolder(ctx context.Context, vm *ClusterResource) {
 		if err != nil || !isHolder(cfg.Str("tags")) || len(ParseDisks(cfg)) > 0 {
 			return
 		}
-		_ = s.holderDelete(ctx, project, vm, s.C.DeleteVMConfigDisks)
+		_ = s.holderDelete(ctx, project, vm, s.C.DeleteVMConfigDisks, nil)
 		return
 	}
 	cfg, err := s.C.GetVMConfig(ctx, vm.Node, vm.VMID)

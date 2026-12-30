@@ -37,6 +37,59 @@ func (s *Service) holderMove(ctx context.Context, project string, vm, target *Cl
 		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free})
 	})
 }
+
+// checkKeptDiskSlot binds a mutation to the selected disk rather than merely
+// to the slot that held it earlier. Only an unused slot is eligible to move.
+func checkKeptDiskSlot(cfg VMConfig, slot, expected string, detached bool) error {
+	disks, err := keepServerDisks(cfg)
+	if err != nil {
+		return err
+	}
+	if prefix, ok := diskSlotPrefix(slot); ok && (prefix == "unused") == detached {
+		for _, d := range disks {
+			if d.Slot == slot && d.VolID == expected && !d.Boot {
+				return nil
+			}
+		}
+	}
+	return conflictf("The server's disk at %s changed while keeping its volumes. Reload the page and try again", slot)
+}
+
+func (s *Service) holderKeepProof(ctx context.Context, project, kind string, vm *ClusterResource, slot, expected string, detached bool) (holderProof, error) {
+	return s.holderProofForChecked(ctx, project, kind, vm, func(cfg VMConfig) error {
+		return checkKeptDiskSlot(cfg, slot, expected, detached)
+	})
+}
+
+func (s *Service) holderKeepDetach(ctx context.Context, project string, vm *ClusterResource, slot, expected string) error {
+	p, err := s.holderKeepProof(ctx, project, "config", vm, slot, expected, false)
+	if err != nil {
+		return err
+	}
+	p.Delete = []string{slot}
+	return s.holderTask(ctx, p, s.HolderBudgets.defaults().Config, func(q context.Context) (UPID, error) {
+		return s.C.SetVMConfig(q, vm.Node, vm.VMID, nil, slot)
+	})
+}
+
+func (s *Service) holderKeepMove(ctx context.Context, project string, vm, target *ClusterResource, slot, free, expected string) error {
+	// Prove the target before the final source reads, not between the last
+	// source read and dispatch. The journal then names the verified disk.
+	t, err := s.holderProofFor(ctx, project, "move", target)
+	if err != nil {
+		return err
+	}
+	p, err := s.holderKeepProof(ctx, project, "move", vm, slot, expected, true)
+	if err != nil {
+		return err
+	}
+	p.Slot, p.TargetSlot, p.Disk = slot, free, expected
+	p.Target = &t.Source
+	return s.holderTask(ctx, p, s.HolderBudgets.defaults().Config, func(q context.Context) (UPID, error) {
+		return s.C.MoveDisk(q, vm.Node, vm.VMID, MoveDiskOpts{Disk: slot, TargetVMID: target.VMID, TargetDisk: free})
+	})
+}
+
 func (s *Service) holderStop(ctx context.Context, project string, vm *ClusterResource) error {
 	p, err := s.holderProofFor(ctx, project, "stop", vm)
 	if err != nil {
@@ -47,8 +100,8 @@ func (s *Service) holderStop(ctx context.Context, project string, vm *ClusterRes
 
 // holderDelete destroys vm with destroy: DeleteVM for a server, DeleteVMConfigDisks for a holder. A holder is made without
 // a disk, so it can get a number under which a volume stands that is not the portal's (PassOver); that volume stays.
-func (s *Service) holderDelete(ctx context.Context, project string, vm *ClusterResource, destroy func(ctx context.Context, node string, vmid int) (UPID, error)) error {
-	p, err := s.holderProofFor(ctx, project, "delete", vm)
+func (s *Service) holderDelete(ctx context.Context, project string, vm *ClusterResource, destroy func(ctx context.Context, node string, vmid int) (UPID, error), check func(VMConfig) error) error {
+	p, err := s.holderProofForChecked(ctx, project, "delete", vm, check)
 	if err != nil {
 		return err
 	}
@@ -107,7 +160,7 @@ func (s *Service) fencedCarry(ctx context.Context, project string, vm *ClusterRe
 
 // deleteFencedServer is also used for project teardown. Holder deletion is only
 // admitted here from teardown/empty-holder cleanup, never a tenant server action.
-func (s *Service) deleteFencedServer(ctx context.Context, project string, vm *ClusterResource, allowHolder bool) error {
+func (s *Service) deleteFencedServer(ctx context.Context, project string, vm *ClusterResource, allowHolder bool, check func(VMConfig) error) error {
 	cfg, err := s.C.GetVMConfig(ctx, vm.Node, vm.VMID)
 	if err != nil {
 		return err
@@ -141,7 +194,7 @@ func (s *Service) deleteFencedServer(ctx context.Context, project string, vm *Cl
 			return err
 		}
 	}
-	return s.holderDelete(ctx, project, vm, destroy)
+	return s.holderDelete(ctx, project, vm, destroy, check)
 }
 func (s *Service) holderProjectForPool(pool string) (string, error) {
 	if !strings.HasPrefix(pool, s.PoolPrefix) || len(pool) == len(s.PoolPrefix) {
