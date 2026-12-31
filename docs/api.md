@@ -68,6 +68,7 @@ before relying on it, even if the first response already says so.
 | 5 | `LIST_EXTENSIONS`, `ENABLE_EXTENSION` and `DISABLE_EXTENSION` on a managed PostgreSQL database |
 | 6 | Optional `data.expected` on `SET_NODE_GROUPS` and `UPDATE_CONFIG` protects a whole-set edit from overwriting a change since the last read |
 | 7 | [Create-key lookup](#creating-a-resource-once-idempotency-key) for the same caller and project. An unconfirmed registered cluster or database is `UNCERTAIN`, even when the response already includes a row ID. |
+| 8 | `data.securityGroupIds` on a Proxmox server create picks groups by exact ID; `ifServerUUID` with `ifNoBackups` on a server delete refuses a VM that is not the one you read ([IaC contract](iac.md)) |
 
 The [customer ISO media routes](customer-iso.md#project-api) and [server installation actions](customer-iso.md#install-a-server) are provider-gated. API level 6 alone does not indicate that a provider can import or boot media. `SERVER` accepts `data.source.type: "media"` instead of `imageId` only with qualified media and a bootable storage profile. The stopped-server actions are `ATTACH_MEDIA`, `BOOT_FROM_MEDIA`, `EJECT_MEDIA` and `SET_GUEST_AGENT`.
 
@@ -635,6 +636,14 @@ A group is created with `POST /api/v1/project/{id}/cloud`, type `SECURITY_GROUP`
 the portal's row (`data.securityGroup.description`) and is not sent to Proxmox, whose one comment per group holds
 the project and the name; every sync carries it over the fresh read. It is set at the create and there is no action
 that changes it. A group made in Proxmox itself, or before v0.14.0, has an empty description.
+
+A Proxmox server create from an image or ISO (`POST /api/v1/project/{id}/cloud`, type `SERVER`) also accepts optional
+`data.securityGroupIds`: a non-empty JSON array of unique exact external group IDs (`g` followed by seven lowercase
+letters or digits) that the project owns on that provider and that are not Kubernetes worker groups. It cannot be
+combined with `securityGroupNames`; a `null`, malformed, missing or foreign ID is a `400`, with no fallback to a
+display name or the project's default group. `securityGroupNames` keeps its existing name-or-ID lookup and default
+fallback. The resolved group IDs are stored in the server create's durable job record. This field does not apply to
+disk-file imports. It needs [API level](#api-level) 8: an older API ignores the field and uses the default group.
 
 - `LIST_RULES`: the rules, from the cache row. Each has `id`, `direction`
   (`ingress` or `egress`), `protocol`, `port_range` (`22` or `8000:8100`),
