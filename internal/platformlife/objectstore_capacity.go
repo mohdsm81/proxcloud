@@ -51,7 +51,7 @@ func (s *ObjectStoreSpec) storePairBytes() (int64, bool) {
 // reserves storage, or establishes that the std CSI class uses the boot store.
 // Those checks require separate live evidence before provisioning.
 func checkStoreCapacity(in *Installation, defs []pve.StorageDef, byNode map[string][]pve.NodeStorage, headroomPct float64) (int64, error) {
-	if in == nil || len(in.Spec.Clusters) != 1 || in.Validate() != nil || math.IsNaN(headroomPct) || headroomPct < 0 || headroomPct >= 100 {
+	if in == nil || len(in.Spec.Clusters) != 1 || in.Validate() != nil {
 		return 0, errStoreCapacityUnknown
 	}
 	if inventory := in.Status.storeInventory(); !inventory.empty() {
@@ -59,6 +59,22 @@ func checkStoreCapacity(in *Installation, defs []pve.StorageDef, byNode map[stri
 	}
 	need, ok := in.Spec.ObjectStore.storePairBytes()
 	if !ok {
+		return 0, errStoreCapacityUnknown
+	}
+	group := GroupSystem
+	if in.Spec.ObjectStore.distributed() {
+		if !storeDistributedStorage(defs, in.Spec.Storage.Boot) {
+			return 0, errStoreCapacityUnknown
+		}
+		group = groupStorage
+	}
+	return checkBootCapacity(in, defs, byNode, group, need, headroomPct)
+}
+
+// checkBootCapacity fits the full request on each candidate of a validated
+// installation. Callers enforce their own storage locality and inventory rules.
+func checkBootCapacity(in *Installation, defs []pve.StorageDef, byNode map[string][]pve.NodeStorage, group string, need int64, headroomPct float64) (int64, error) {
+	if math.IsNaN(headroomPct) || headroomPct < 0 || headroomPct >= 100 {
 		return 0, errStoreCapacityUnknown
 	}
 	var def *pve.StorageDef
@@ -72,13 +88,6 @@ func checkStoreCapacity(in *Installation, defs []pve.StorageDef, byNode map[stri
 	}
 	if def == nil || def.Disable != 0 || def.Type == "" || (def.Shared != 0 && def.Shared != 1) || !storeListContains(def.Content, "images") {
 		return 0, errStoreCapacityUnknown
-	}
-	group := GroupSystem
-	if in.Spec.ObjectStore.distributed() {
-		if !storeDistributedStorage(defs, in.Spec.Storage.Boot) {
-			return 0, errStoreCapacityUnknown
-		}
-		group = groupStorage
 	}
 	// Compare the requested decimal percentage with an exact fraction of
 	// bytes: float64 loses single-byte differences above 2^53.

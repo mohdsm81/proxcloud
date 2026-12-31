@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -16,6 +17,23 @@ import (
 )
 
 var claimSiteID = regexp.MustCompile(`^pi-[0-9a-f]{8}$`)
+
+// CheckVaultClaimCapacity reuses the CAPI credential loaded under the
+// installation lock. Do not expose provider errors to the caller.
+func (h *Handler) CheckVaultClaimCapacity(ctx context.Context, in *platformlife.Installation, capi *platformlife.TokenCredential) error {
+	if h == nil || h.esSvc == nil || in == nil || capi == nil {
+		return errors.New("vault claim capacity: missing provider, installation or CAPI credential")
+	}
+	es, err := h.esSvc.Get(ctx, in.ServiceID)
+	if err != nil || es == nil {
+		return errors.New("vault claim capacity: the installation's provider could not be read")
+	}
+	client, err := platformlife.TokenClient(es, capi)
+	if err != nil || client == nil {
+		return errors.New("vault claim capacity: the stored CAPI credential could not be used")
+	}
+	return platformlife.VaultClaimSpaceProblem(ctx, in, client)
+}
 
 // The four case-sensitive fields identify a prior receipt, not desired disk
 // settings. No duplicate keys, new resource IDs, alternate names or sources.
@@ -72,7 +90,7 @@ func (h *Handler) platformVaultPrepareClaim(w http.ResponseWriter, r *http.Reque
 	ev.ResourceMetadata = map[string]any{"attemptId": pgdoc.NewID()}
 	log := func(ctx context.Context, outcome string) error { ev.Outcome = outcome; return h.audit.Log(ctx, ev) }
 	claimAttempt(w, ctx, log, func(commit func(context.Context) error) error {
-		_, err := h.platform.PrepareVaultRaftClaim(ctx, id, q, h.vaultSpace, commit)
+		_, err := h.platform.PrepareVaultRaftClaim(ctx, id, q, h.vaultSpace, h, commit)
 		return err
 	})
 }
