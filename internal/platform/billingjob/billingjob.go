@@ -77,6 +77,11 @@ func (s *Service) Charge(ctx context.Context, timeUnit string, now time.Time) er
 	if !enabled {
 		return nil
 	}
+	if timeUnit == pricing.TimeUnitMinute && s.d.DB != nil {
+		if err := s.Prepare(ctx); err != nil {
+			return err
+		}
+	}
 	profiles, err := s.passedProfiles(ctx)
 	if err != nil {
 		return err
@@ -181,6 +186,9 @@ func (s *Service) Prepare(ctx context.Context) error {
 	if err := s.d.Pricing.PrepareCharges(ctx); err != nil {
 		return err
 	}
+	if err := cloud.EnsureRunnerCorrections(ctx, s.d.DB); err != nil {
+		return err
+	}
 	s.prepared = true
 	return nil
 }
@@ -282,8 +290,15 @@ func (s *Service) chargeBillingResource(
 			}
 		}
 	}
-	if runnerRatesConfigured && cycleTimestamp.Before(cycleEnd) {
-		return s.correctPreviousRunnerMonth(ctx, profile, bc, externalServices, cycleStart, cycleTimestamp)
+	if active && timeUnit == pricing.TimeUnitMinute {
+		if runnerRatesConfigured && cycleTimestamp.Before(cycleEnd) {
+			if err := s.correctPreviousRunnerMonth(ctx, profile, bc, externalServices, cycleStart, cycleTimestamp); err != nil {
+				return err
+			}
+		}
+		if s.d.DB != nil && s.d.Cloud != nil {
+			return s.reconcileRunnerCorrections(ctx, profile, bc, externalServices, cycleTimestamp)
+		}
 	}
 	return nil
 }
