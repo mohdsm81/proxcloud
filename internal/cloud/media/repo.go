@@ -32,7 +32,8 @@ type Attempt struct {
 }
 
 // Row's internal fields (including UPID and the staging path) are never sent to
-// a project. No source URL is stored; it could be a signed URL.
+// a project. Never store a project import URL; it could be a signed URL.
+// Only a catalog release can identify a fixed, public source.
 type Row struct {
 	ID        string   `json:"id"`
 	ServiceID string   `json:"serviceId"`
@@ -46,20 +47,22 @@ type Row struct {
 	UsedBy    []string `json:"usedBy,omitempty"`
 	// An accepted attach can land after a lost HTTP response. Neither an
 	// empty config nor an elapsed lease proves that writer is done.
-	PendingAttach  map[string]string `json:"pendingAttach,omitempty"`
-	AcceptedBy     string            `json:"acceptedBy"`
-	AcceptedAt     time.Time         `json:"acceptedAt"`
-	ReadyAt        time.Time         `json:"readyAt,omitempty"`
-	Volume         string            `json:"volume,omitempty"`
-	Node           string            `json:"node,omitempty"`
-	ClusterKey     string            `json:"clusterKey"`
-	StagingBytes   int64             `json:"stagingBytes"`
-	Attempts       []Attempt         `json:"attempts,omitempty"`
-	StageVolume    string            `json:"stageVolume,omitempty"`
-	StageDigest    string            `json:"stageDigest,omitempty"`
-	UploadStore    string            `json:"uploadStore,omitempty"`
-	UploadRevision string            `json:"uploadRevision,omitempty"`
-	UploadUntil    int64             `json:"uploadUntil,omitempty"` // Unix seconds, advanced only by committed appends
+	PendingAttach     map[string]string  `json:"pendingAttach,omitempty"`
+	AcceptedBy        string             `json:"acceptedBy"`
+	AcceptedAt        time.Time          `json:"acceptedAt"`
+	ReadyAt           time.Time          `json:"readyAt,omitempty"`
+	Volume            string             `json:"volume,omitempty"`
+	Node              string             `json:"node,omitempty"`
+	ClusterKey        string             `json:"clusterKey"`
+	StagingBytes      int64              `json:"stagingBytes"`
+	Attempts          []Attempt          `json:"attempts,omitempty"`
+	StageVolume       string             `json:"stageVolume,omitempty"`
+	StageDigest       string             `json:"stageDigest,omitempty"`
+	UploadStore       string             `json:"uploadStore,omitempty"`
+	UploadRevision    string             `json:"uploadRevision,omitempty"`
+	UploadUntil       int64              `json:"uploadUntil,omitempty"` // Unix seconds, advanced only by committed appends
+	CatalogProvenance *CatalogProvenance `json:"catalogProvenance,omitempty"`
+	CatalogLicence    *CatalogLicence    `json:"catalogLicence,omitempty"`
 }
 
 func (r Row) QuotaBytes() int64 {
@@ -123,10 +126,14 @@ func (r *Repo) Insert(ctx context.Context, row *Row) error {
 
 func (r *Repo) Get(ctx context.Context, serviceID, projectID, id string) (row Row, err error) {
 	found, err := r.col.Get(ctx, id, &row)
-	if err == nil && (!found || row.ServiceID != serviceID || row.ProjectID != projectID) {
+	if err == nil && (!found || !row.inScope(serviceID, projectID, id)) {
 		err = ErrNotFound
 	}
 	return row, err
+}
+
+func (r Row) inScope(service, owner, id string) bool {
+	return service != "" && id != "" && r.ServiceID == service && r.ProjectID == owner && r.ID == id
 }
 
 func (r *Repo) Edit(ctx context.Context, serviceID, projectID, id string, apply func(*Row) error) (row Row, err error) {
@@ -135,7 +142,7 @@ func (r *Repo) Edit(ctx context.Context, serviceID, projectID, id string, apply 
 		if err != nil {
 			return err
 		}
-		if !found || row.ServiceID != serviceID || row.ProjectID != projectID {
+		if !found || !row.inScope(serviceID, projectID, id) {
 			return ErrNotFound
 		}
 		if err := apply(&row); err != nil {
@@ -155,7 +162,7 @@ func (r *Repo) Claim(ctx context.Context, serviceID, owner, id, server string, a
 	}
 	_, err := r.Edit(ctx, serviceID, owner, id, func(row *Row) error {
 		if add {
-			if row.State != Ready {
+			if !row.CustomerReady() {
 				return ErrState
 			}
 			if !slices.Contains(row.UsedBy, server) {
@@ -180,7 +187,7 @@ func (r *Repo) AttachIntent(ctx context.Context, service, owner, id, server, non
 			return ErrState
 		}
 		if begin {
-			if row.PendingAttach[server] != "" {
+			if !row.CustomerReady() || row.PendingAttach[server] != "" {
 				return ErrState
 			}
 			if row.PendingAttach == nil {
@@ -238,9 +245,12 @@ func (r *Repo) releaseClaims(ctx context.Context, service, project, server strin
 }
 
 func (r *Repo) Delete(ctx context.Context, serviceID, owner, id string) error {
+	if owner == "" {
+		return ErrState // no trusted catalog storage receipt yet
+	}
 	return r.col.DB().WithTx(ctx, func(ctx context.Context) error {
 		row, err := r.Edit(ctx, serviceID, owner, id, func(row *Row) error {
-			if len(row.UsedBy) != 0 {
+			if row.HasClaims() {
 				return ErrInUse
 			}
 			if row.State != Deleting || row.InFlight() || row.StagingBytes != 0 || row.Volume != "" {
