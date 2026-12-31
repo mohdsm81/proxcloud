@@ -317,6 +317,8 @@ type DatabaseSpec struct {
 	// only be laid down on a fresh data directory, so recovery produces a NEW database and the
 	// damaged one stays untouched until the customer is satisfied.
 	RestoreFrom *RestoreSource
+	// mariaDBRestorePlugins is the source's startup profile, not a create or restore input.
+	mariaDBRestorePlugins []string
 	// SSO is the Dashboards OIDC block, accepted at create so a customer does not have to
 	// create the database and then immediately reconfigure it. Same shape SET_SSO patches
 	// later (values.opensearch.sso); empty = off. Setting it implies DashboardsEnabled.
@@ -599,8 +601,8 @@ type RestoreSource struct {
 	// MaxConnections is the source's max_connections, at least 100, "" when it has none. Read like OSBase: recovery
 	// pauses for good when the source's log asks for more connections than the copy allows.
 	MaxConnections string
-	// QueryStatistics is the source's immutable choice, filled by CreateDatabase, not a restore request field.
-	QueryStatistics bool
+	// Runtime is the source's postgresRuntime at TargetTime, read like OSBase.
+	Runtime map[string]any
 	// BackupName pins WHICH backup to start from. CNPG finds the right base backup itself. For
 	// mariadb it is optional and names a file in the store; MariaDBRestorePoint sets it, with its
 	// time in TargetTime, which is what the operator reads. REQUIRED for mysql, whose restore CR

@@ -46,6 +46,7 @@ type Handler struct {
 	vaultGuard    func(context.Context, *httpx.RequestContext) error
 	vaultProvider *vaultProvider // nil without managed services
 	vaultRates    vaultRates
+	vaultMail     *vaultMail // SetVaultReminders; nil = no reminders
 
 	github        *gitHubLinks    // nil until explicitly enabled for named projects
 	buildProjects map[string]bool // additional opt-in; linking alone never polls
@@ -481,6 +482,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Put("/project/{id}/certificates/{certId}", h.lbCertReplace)
 	r.Delete("/project/{id}/certificates/{certId}", h.lbCertDelete)
 	r.Get("/project/{id}/github", h.githubGet)
+	r.Get("/project/{id}/github/branches", h.githubBranches)
 	r.Post("/project/{id}/github/connect", h.githubConnect)
 	r.Post("/github/callback", h.githubCallback)
 	// Serverless functions (cloud_function.go, cloud_function_public.go). No build dispatch or hostnames.

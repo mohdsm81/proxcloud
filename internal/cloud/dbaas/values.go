@@ -2,6 +2,7 @@ package dbaas
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -75,19 +76,22 @@ func BuildValues(cfg Config, spec DatabaseSpec) map[string]any {
 	}
 	if spec.Engine == EnginePostgreSQL {
 		pg, base := map[string]any{}, PostgresOSBase
-		statistics := spec.QueryStatistics
+		if spec.QueryStatistics {
+			pg["queryStatistics"] = true
+		}
 		if spec.RestoreFrom != nil {
 			base = spec.RestoreFrom.OSBase
-			statistics = spec.RestoreFrom.QueryStatistics
+			maps.Copy(pg, spec.RestoreFrom.Runtime)
+			// The jobs of the source would run in the copy too. They wait until somebody has looked at them.
+			if cron, _ := dig(pg, "extensions", "pg_cron").(map[string]any); cron != nil {
+				cron["paused"] = true
+			}
 			if spec.RestoreFrom.MaxConnections != "" {
 				pg["parameters"] = map[string]any{"max_connections": spec.RestoreFrom.MaxConnections}
 			}
 		}
 		if base != "" && chartReadsOSBase(cfg.ChartVersion) {
 			pg["osBase"] = base
-		}
-		if statistics {
-			pg["queryStatistics"] = true
 		}
 		if len(pg) > 0 {
 			values["postgresql"] = pg
@@ -113,6 +117,9 @@ func BuildValues(cfg Config, spec DatabaseSpec) map[string]any {
 		})
 	}
 	cfg.setStaging(values)
+	if spec.Engine == EngineMariaDB && spec.RestoreFrom != nil && spec.mariaDBRestorePlugins != nil {
+		setMariaDBPlugins(values, spec.mariaDBRestorePlugins)
+	}
 	return values
 }
 
@@ -147,6 +154,17 @@ func restoreValues(cfg Config, dbID, projectID string, src RestoreSource) map[st
 		out["backupName"] = src.BackupName
 	}
 	return out
+}
+
+// setMariaDBPlugins preserves an explicit empty list so removal can be verified on every instance.
+func setMariaDBPlugins(values map[string]any, plugins []string) {
+	block, _ := values["mariadb"].(map[string]any)
+	if block == nil {
+		block = map[string]any{}
+		values["mariadb"] = block
+	}
+	delete(block, "localesPlugin") // legacy intent was folded into the profile before replacing it
+	block["plugins"] = append([]string{}, plugins...)
 }
 
 // setStaging writes what the location's machines leave a MariaDB backup or restore for its copies (mariadb.stagingGi):

@@ -93,7 +93,7 @@
    "VaultFields": {"type": "object", "minProperties": 1, "maxProperties": 64, "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$"}, "additionalProperties": {"type": "string"}, "description": "String values only. Maximum encoded map size 32 KiB."},
    "VaultVersion": {"type": "object", "required": ["version"], "properties": {"version": {"type": "integer", "minimum": 1}}, "additionalProperties": false},
    "VaultKey": {"type": "object", "required": ["name", "latestVersion", "minDecryptionVersion"], "properties": {"name": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$"}, "latestVersion": {"type": "integer", "minimum": 1}, "minDecryptionVersion": {"type": "integer", "minimum": 1}}, "additionalProperties": false},
-   "VaultHistory": {"type": "object", "required": ["currentVersion", "versions"], "properties": {"currentVersion": {"type": "integer", "minimum": 1}, "versions": {"type": "array", "items": {"type": "object", "required": ["version", "deleted", "destroyed"], "properties": {"version": {"type": "integer", "minimum": 1}, "deleted": {"type": "boolean"}, "destroyed": {"type": "boolean"}}, "additionalProperties": false}}}, "additionalProperties": false},
+   "VaultHistory": {"type": "object", "required": ["currentVersion", "versions"], "properties": {"itemId": {"type": "string", "pattern": "^[a-f0-9]{24}$", "description": "Opaque item ID when the inventory matches OpenBao. Required for destroy and forget."}, "currentVersion": {"type": "integer", "minimum": 1}, "versions": {"type": "array", "items": {"type": "object", "required": ["version", "deleted", "destroyed"], "properties": {"version": {"type": "integer", "minimum": 1}, "deleted": {"type": "boolean"}, "destroyed": {"type": "boolean"}}, "additionalProperties": false}}}, "additionalProperties": false},
    "VaultSummary": {"type": "object", "required": ["state", "serviceId", "location", "secretCount", "keyCount", "secretLimit", "keyLimit", "canRead", "canWrite", "canAdmin", "canEnable"], "properties": {"state": {"type": "string", "enum": ["disabled", "pending", "ready"]}, "serviceId": {"type": "string"}, "location": {"type": "string"}, "secretCount": {"type": "integer", "minimum": 0}, "keyCount": {"type": "integer", "minimum": 0}, "secretLimit": {"type": "integer", "minimum": 0}, "keyLimit": {"type": "integer", "minimum": 0}, "canRead": {"type": "boolean"}, "canWrite": {"type": "boolean"}, "canAdmin": {"type": "boolean"}, "canEnable": {"type": "boolean", "description": "Explicit eligibility to enable Vault for a disabled project or resume pending setup. Requires site evidence, growth capacity, Vault admin and cloud manage. Missing or false means do not offer. POST always rechecks."}}, "additionalProperties": false},
    "RunnerPoolConfig": {
     "type": "object", "additionalProperties": false,
@@ -1630,6 +1630,7 @@
      }},
      "databaseEngines": {"type": "object", "additionalProperties": {"type": "object", "required": ["versions", "replicas"], "properties": {
       "versions": {"type": ["array", "null"], "items": {"type": "string"}}, "default": {"type": "string"}, "replicas": {"type": "array", "items": {"type": "integer"}},
+      "pluginProfiles": {"type": "object", "description": "Qualified MariaDB startup plugin names by engine version. Omitted if chart or namespace placement excludes amd64.", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
       "retiredVersions": {"type": "array", "items": {"type": "string"}}, "queryStatisticsVersions": {"type": "array", "items": {"type": "string"}},
       "runtimeOptions": {"type": "object", "readOnly": true, "description": "Location offers by engine version and extension name, with SQL versions only. Not installed state.", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}},
       "beta": {"type": "boolean"}, "closed": {"type": "boolean"}, "backupDataGiB": {"type": "integer"}
@@ -5375,6 +5376,21 @@
       "type": "array",
       "items": {
        "$ref": "#/components/schemas/GitHubInstallation"
+      }
+     }
+    }
+   },
+   "GitHubBranches": {
+    "type": "object",
+    "required": [
+     "branches"
+    ],
+    "properties": {
+     "branches": {
+      "type": "array",
+      "description": "Branch names in GitHub's order, without names that a function source does not accept.",
+      "items": {
+       "type": "string"
       }
      }
     }
@@ -9677,7 +9693,7 @@
   },
   "/api/v1/project/{id}/cloud/{resourceId}/action": {
    "post": {
-    "description": "Successful SECURITY_GROUP ADD_RULE, UPDATE_RULE and DELETE_RULE actions include result.rules: the firewall rule list after the write, in LIST_RULES format, or \"unavailable\" if the list could not be read. Do not replay the write on a failed readback. DATABASE_CLUSTER SET_ALLOWED_CIDRS replaces only customer data.allowedCidrs. For DATABASE_CLUSTER and KUBERNETES_CLUSTER, platform fields are refused (400). An earlier change or running sync returns 409. If UPDATE_SYSTEM_IMAGE cannot connect (409), the operator checks Platform addresses. For PostgreSQL, LIST_EXTENSIONS takes an optional data.database. ENABLE_EXTENSION and DISABLE_EXTENSION require data.database and data.name. To also enable missing prerequisites, list their exact names in data.dependencies. Disable uses RESTRICT. Each returns result.database, result.databases and result.extensions (API level 5). GET_QUERY_STATISTICS on an opted-in PostgreSQL 18 cluster takes only data.database and returns up to ten writer statement counters for that logical database, without SQL text. From API level 6 SET_NODE_GROUPS and UPDATE_CONFIG accept data.expected. An invalid baseline returns 400; a stale one returns 409 without replacing the configuration. See docs/api.md.",
+    "description": "Successful SECURITY_GROUP ADD_RULE, UPDATE_RULE and DELETE_RULE actions include result.rules: the firewall rule list after the write, in LIST_RULES format, or \"unavailable\" if the list could not be read. Do not replay the write on a failed readback. DATABASE_CLUSTER and KUBERNETES_CLUSTER SET_ALLOWED_CIDRS replaces only customer data.allowedCidrs; an empty list allows every source address. For DATABASE_CLUSTER and KUBERNETES_CLUSTER, platform fields are refused (400). An earlier change or running sync returns 409. If UPDATE_SYSTEM_IMAGE cannot connect (409), the operator checks Platform addresses. For PostgreSQL, LIST_EXTENSIONS takes an optional data.database. ENABLE_EXTENSION and DISABLE_EXTENSION require data.database and data.name. To also enable missing prerequisites, list their exact names in data.dependencies. Disable uses RESTRICT. Each returns result.database, result.databases and result.extensions (API level 5). GET_QUERY_STATISTICS on an opted-in PostgreSQL 18 cluster takes only data.database and returns up to ten writer statement counters for that logical database, without SQL text. SET_MARIADB_PLUGINS takes only data.plugins (the complete array of qualified MariaDB startup profiles) and data.confirm=true, and restarts all instances. An unchanged request does not restart. An empty array removes all profiles. Read database.mariadb_plugins on the resource to see requested and all-instance verified status. Incompatible or unsafe changes return 409. From API level 6 SET_NODE_GROUPS and UPDATE_CONFIG accept data.expected. An invalid baseline returns 400; a stale one returns 409 without replacing the configuration. See docs/api.md.",
     "operationId": "postProjectByIdCloudByResourceIdAction",
     "parameters": [
      {
@@ -11139,6 +11155,76 @@
     ]
    }
   },
+  "/api/v1/project/{id}/github/branches": {
+   "get": {
+    "operationId": "getProjectByIdGithubBranches",
+    "description": "List the branches of one repository in the project's GitHub Builds selection. Requires manage access and a project where builds are enabled. A repository that is not selected is refused before GitHub is asked. Requires a signed-in customer session; API tokens and project tokens cannot call this route. Project tokens cannot call this route.",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "linkId",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Decimal installation ID from the project's selection."
+     },
+     {
+      "in": "query",
+      "name": "repositoryId",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "format": "int64",
+       "minimum": 1
+      },
+      "description": "ID of a selected repository of that installation."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Branch names that a function source accepts.",
+      "headers": {
+       "X-Proxcloud-Api-Level": {
+        "$ref": "#/components/headers/ApiLevel"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "data"
+         ],
+         "properties": {
+          "data": {
+           "$ref": "#/components/schemas/GitHubBranches"
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "tags": [
+     "project"
+    ]
+   }
+  },
   "/api/v1/project/{id}/github/connect": {
    "post": {
     "operationId": "postProjectByIdGithubConnect",
@@ -11283,6 +11369,7 @@
   "/api/v1/project/{id}/media": {
    "get": {
     "operationId": "listProjectMedia", "tags": ["project"], "summary": "List project installation media and visible catalog entries",
+    "description": "The media storage meter counts the confirmed uncompressed size of each project ISO rounded up to whole GiB until provider removal is confirmed. Catalog entries, staging and unconfirmed copies do not count.",
     "parameters": [
      {"in": "path", "name": "id", "required": true, "schema": {"type": "string"}},
      {"in": "header", "name": "x-service-id", "schema": {"type": "string"}},
@@ -15782,6 +15869,28 @@
     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}, {"$ref": "#/components/parameters/VaultLocation"}, {"$ref": "#/components/parameters/VaultServiceId"}],
     "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["path", "version", "cas"], "properties": {"path": {"$ref": "#/components/schemas/VaultPath"}, "version": {"type": "integer", "minimum": 1}, "cas": {"type": "integer", "minimum": 1}}, "additionalProperties": false}}}},
     "responses": {"200": {"description": "Audited result", "content": {"application/json": {"schema": {"type": "object", "required": ["data"], "properties": {"data": {"$ref": "#/components/schemas/VaultVersion"}}, "additionalProperties": false}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "409": {"description": "State, quota or version conflict"}, "429": {"description": "Request budget exceeded"}, "503": {"description": "Vault, policy, admission or audit unavailable"}, "default": {"$ref": "#/components/responses/Error"}}
+   }
+  },
+  "/api/v1/project/{id}/vault/destroy": {
+   "post": {
+    "operationId": "postProjectVaultDestroy",
+    "tags": ["project"],
+    "summary": "Permanently destroy one retained KV version",
+    "description": "Interactive customer session only. Requires vault:admin. No-store. Confirmation is the exact path, one space, and the decimal version number. itemId must be the current ID from GET /versions. The path still counts toward quota.",
+    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}, {"$ref": "#/components/parameters/VaultLocation"}, {"$ref": "#/components/parameters/VaultServiceId"}],
+    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["path", "itemId", "version", "confirmation"], "properties": {"path": {"$ref": "#/components/schemas/VaultPath"}, "itemId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}, "version": {"type": "integer", "minimum": 1}, "confirmation": {"type": "string", "maxLength": 277}}, "additionalProperties": false}}}},
+    "responses": {"200": {"description": "Audited result", "content": {"application/json": {"schema": {"type": "object", "required": ["data"], "properties": {"data": {"$ref": "#/components/schemas/VaultVersion"}}, "additionalProperties": false}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "409": {"description": "State, quota or version conflict"}, "429": {"description": "Request budget exceeded"}, "503": {"description": "Vault, policy, admission or audit unavailable"}, "default": {"$ref": "#/components/responses/Error"}}
+   }
+  },
+  "/api/v1/project/{id}/vault/forget": {
+   "post": {
+    "operationId": "postProjectVaultForget",
+    "tags": ["project"],
+    "summary": "Permanently forget a KV path",
+    "description": "Interactive customer session only. Requires vault:admin. No-store. Confirmation is the exact path and itemId must be the current ID from GET /versions. All versions are deleted and one quota slot is freed. Older snapshots may still contain the data.",
+    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}, {"$ref": "#/components/parameters/VaultLocation"}, {"$ref": "#/components/parameters/VaultServiceId"}],
+    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["path", "itemId", "confirmation"], "properties": {"path": {"$ref": "#/components/schemas/VaultPath"}, "itemId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}, "confirmation": {"type": "string", "maxLength": 256}}, "additionalProperties": false}}}},
+    "responses": {"200": {"description": "Audited result", "content": {"application/json": {"schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["forgotten"], "properties": {"forgotten": {"const": true}}, "additionalProperties": false}}, "additionalProperties": false}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "409": {"description": "State, quota or version conflict"}, "429": {"description": "Request budget exceeded"}, "503": {"description": "Vault, policy, admission or audit unavailable"}, "default": {"$ref": "#/components/responses/Error"}}
    }
   },
   "/api/v1/project/{id}/vault/keys": {

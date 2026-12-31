@@ -99,6 +99,23 @@ on an answer that refuses the credential itself: a `401`, the `403` of an organi
 or `404` a project token gets outside its project or its routes. A change that raises the level adds its row here in
 the same pull request (`apiLevel`, `internal/server/server.go`).
 
+### Managed Vault irreversible KV actions
+
+Both actions use `/api/v1/project/{id}/vault` with the usual `serviceId` and
+`location` query parameters. They require an interactive `vault:admin` session,
+not a project token, personal access token or MCP call. Use JSON; responses are
+not cached.
+
+- `POST /destroy`: send `path`, `itemId` from `GET /versions`, `version`, and
+  `confirmation` equal to `<path> <version>` (one space and the decimal version
+  number). Returns `data.version`. It does not release the paid path.
+- `POST /forget`: send `path`, `itemId` from `GET /versions`, and `confirmation`
+  equal to the path. Returns `data.forgotten: true` after the metadata is gone
+  and the quota slot is released. An old item ID does not match a replacement
+  at the same path. Older snapshots may still contain the secret. If the call is
+  interrupted, the region refuses Vault requests until maintenance finishes the
+  removal (every 15 minutes).
+
 ### Managed Vault sessions
 
 Under `/api/v1/project/{id}/vault`, both session operations require a signed-in customer with `vault:admin`, the selected `serviceId` and `location` query parameters, and a ready Vault binding. Personal access tokens, project tokens and MCP cannot manage sessions.
@@ -884,7 +901,8 @@ disk-file imports. It needs [API level](#api-level) 8: an older API ignores the 
 
 A group is put on a server and taken off it with the server actions
 `ADD_SECURITY_GROUP` and `REMOVE_SECURITY_GROUP` (the resource is the `SERVER`;
-data `securityGroup`: the group's id, cache id or name). Both answer `409` on a
+data `securityGroup`: the group's id, cache id or name; an id wins over another
+group's name, and a cache id whose group is gone from Proxmox is a `400`). Both answer `409` on a
 worker node of a Kubernetes cluster (its one group is the cluster's) and on a
 load balancer's server (its rules are the listeners'); the second refusal is
 also made inside `pve.Service.AttachSecurityGroup`, for every caller. From v0.19.1
@@ -1036,6 +1054,10 @@ At API level 4, a client with read access can compare these settings without a s
   shows the configured maintenance addresses separately as `{cidrs, reason}`. It is not a live connection check.
   The project's service list includes `platform_access` for the create form. Send only the customer's `data.allowedCidrs`;
   create and action requests naming platform fields or `clientAllowedCidrs` return `400`.
+  From v0.20.0 `{"action": "SET_ALLOWED_CIDRS", "data": {"allowedCidrs": ["203.0.113.0/24"]}}` on the cluster replaces the customer's
+  list and answers `{"result": "UPDATING"}`. An empty list allows every source address, also where the provider has a
+  default; a missing one is `400`. It needs the same permission as the other changes of a cluster and touches no quota.
+  Include the address the cluster's nodes connect from ([Kubernetes API access](managed-k8s.md#kubernetes-api-access)).
 
 **Records of a DNS zone.** `GET /api/v1/project/{id}/cloud/{resourceId}/records` (from v0.18.0, the MCP tool
 `list_dns_records`) reads them from the DNS server: a list of `name`, `type`, `ttl` and `records`, each with `content`
@@ -1852,7 +1874,7 @@ Operators can [switch them on](managed-functions.md#switching-functions-on) on a
 sandbox placement and a capable BOM. Where the provider does not offer functions, `GET` and `DELETE` still work
 for existing records; all other routes answer `403 functions are not offered here`. Without a function service,
 every route answers `503 functions are not configured`. Operations that start usage answer `503` if a provider
-release gate fails or the job scheduler is off. The bodies, the statuses, what is refused as not offered (`gpu`, `source`, `domains`: `400`; `exposure: public`
+release gate fails or the job scheduler is off. The bodies, the statuses, what is refused as not offered (`gpu`, `domains`: `400`; `source`: `400` where GitHub Builds, below, is off for the project; `exposure: public`
 and `publicRateLimit` where the provider's `config.sandbox.functions.public` block is off or does not name the
 project: `400`; the managed sandbox chart pinned by the platform BOM does not deploy a public proxy), the public endpoint (`exposure`,
 `auth`, `publicRateLimit`, the mark on the Deployment), the outbound rules (`network {allowInternet, allowOut,
@@ -1880,6 +1902,16 @@ naming the row. `POST /api/v1/admin/service/{id}/sandbox/release-check` lists th
 `function-sealing-key`, `function-proxy`, `function-billing`, and the warning `function-price`) after the
 provider's release gates, where the provider holds a function wake token or has the block on
 ([managed-functions.md](managed-functions.md#switching-functions-on)).
+
+GitHub Builds: where the operator [has activated them](github-app-registration.md#activate-builds) for the project, a
+function create or `PATCH` takes `source` in place of `image`
+([its fields](github-app-registration.md#queue-a-function-from-a-branch)). `GET
+/api/v1/project/{id}/github/branches?linkId=<installation id>&repositoryId=<repository id>` lists the branches a source can
+name: `200` with `data.branches`, an array of names. Both parameters are required and come from
+`GET /api/v1/project/{id}/github?purpose=builds`. The route needs a customer session with
+`project:cloud_resource:manage` (`403` without it); project tokens, service accounts and personal API tokens cannot call
+it. It answers `404` where builds are off for the project, `400` for a repository outside the project's selection, before
+GitHub is asked, and `502` when GitHub does not give the list or the repository has too many branches.
 
 `sandbox-proxy` calls two routes with the provider's function wake token (`secret.functionWakeToken`, a bearer;
 no user credential): `POST /api/v1/internal/functions/{functionID}/wake` (`200 {functionID, instances}`, `401`,
@@ -2278,6 +2310,9 @@ databases; per-database extension actions do not enable or disable it.
 Keys are engine versions, then extension names; values are SQL versions. An absent entry is not offered. This is the
 [location catalog](managed-dbaas.md#postgresql-runtime-offers), not an installation or readiness report. It does not
 change `queryStatisticsVersions`. Package images, paths and environment settings are not project inputs.
+A restore takes the options that its source had at `targetTime`, with the same package images, and needs no field for it. It
+answers `409` and creates nothing when they are not known for that time or when the location's database chart cannot start them.
+Jobs of `pg_cron` are paused in the new database until the operator resumes them. `UPGRADE` to a version without these options is `409`.
 
 **PostgreSQL extensions** (API level 5). Use `POST /api/v1/project/{id}/cloud/{resourceId}/action` on a running
 PostgreSQL `DATABASE_CLUSTER`. All three actions require `project:cloud_resource:manage`. Each example is a separate request:
@@ -2332,6 +2367,29 @@ query text, role identifiers, or data from other logical databases. Counters are
 a restart, failover or reset. `409` means disabled, not ready, or not accessible with the existing database login;
 `503` means the writer could not be sampled. An empty array means no eligible counters were visible at sampling time.
 
+#### MariaDB startup plugins
+
+On the existing project database action route (`POST /api/v1/project/{id}/cloud/{resourceId}/action`,
+`project:cloud_resource:manage`), send the complete desired set and confirm the operator's rolling restart:
+
+```json
+{"action":"SET_MARIADB_PLUGINS","data":{"plugins":["locales","metadata_lock_info"],"confirm":true}}
+```
+
+The service catalog lists available profiles by engine version in `databaseEngines.mariadb.pluginProfiles`.
+The field is omitted if the provider's chart or namespace placement explicitly excludes amd64.
+The action is for MariaDB 11.8 on its pinned 11.8.10 amd64 image and database chart 0.8.0 or later only.
+An omitted array, duplicate or unknown name, or missing confirmation returns `400`. An unsupported pin or
+placement, unsafe restart or unfinished rollout returns `409` without changing the Application. An identical
+request returns `result: "UNCHANGED", restarts: false`; a change returns `result: "UPDATING", restarts: true`.
+An empty array removes all managed plugins. On a database that never had a profile it changes nothing: the answer is
+`UNCHANGED` and the resource gets no `mariadb_plugins` block. There is no SQL registration.
+
+Read `data.database.mariadb_plugins` on the database resource for `requested`, `verified`, `instances`,
+`verified_instances` and `status`. `verified` is `null` while status is `PENDING`, even if some instances
+already match, and equals the requested array when the status is `VERIFIED`. A matching physical restore
+inherits the source profile; a target without support for the profile is refused before provisioning.
+
 From v0.18.0 the portal writes the provider's `config.database.mariadbStagingGi` (GiB, for the copies of one MariaDB backup or
 restore on a machine's disk) into a MariaDB database at create, with `SET_BACKUP`, `CREATE_BACKUP` and `bump-chart`. The runs of a
 managed-services platform keep the key at half of the disk of its machines. To change it by hand, send the whole `config.database` back
@@ -2352,6 +2410,13 @@ edit keeps the run's settings. A conflicting backup edit returns `409`. Read the
 For `DATABASE_CLUSTER`, send only the customer's `data.allowedCidrs` on create, restore or `SET_ALLOWED_CIDRS`.
 An empty list allows all sources. `data.database.allowed_cidrs` returns only customer entries (omitted when empty).
 A restore does not copy the list of its source.
+
+The read-only endpoint of a database (`SET_READ_ENDPOINT {"enabled": true}`) has three fields in `data.database`:
+
+- `read_endpoint`: `true` when it is on. Always `false` for one instance and for an engine that has none.
+- `read_endpoint_host`: the address to read from, empty until there is one. The port is the database's `port` for postgresql and
+  `3307` for mysql and mariadb, which use the address of the writer.
+- `read_endpoint_lb`: `true` when the endpoint has a load balancer of its own (postgresql), which the price plan can bill.
 
 `data.database.platform_access` shows the configured maintenance addresses, not a live connection check. For example:
 `{"cidrs":["192.0.2.20/32"],"reason":"Configured for updates and checks. Changes may take time to apply."}`.
@@ -2522,7 +2587,7 @@ the ones that were measured. `grown_at` is there for 25 minutes after the storag
 20 minutes, or of another storage size or number of instances than the row has now, is answered as `unknown`. A row that was not read yet has no `disk`: take that as `unknown`
 ([managed-dbaas.md](managed-dbaas.md#how-full-the-disk-is)).
 
-From v0.15.0 the changes of one cluster (`UPGRADE`, `SET_NODE_GROUPS`, `SET_HA` (v0.17.0), `SET_FIXED_NODES_ANNOUNCE` (v0.18.0), `SET_OIDC`, `SET_ADDONS`, `APPLY_PLATFORM_UPDATE`
+From v0.15.0 the changes of one cluster (`UPGRADE`, `SET_NODE_GROUPS`, `SET_HA` (v0.17.0), `SET_FIXED_NODES_ANNOUNCE` (v0.18.0), `SET_OIDC`, `SET_ALLOWED_CIDRS` (v0.20.0), `SET_ADDONS`, `APPLY_PLATFORM_UPDATE`
 and the operator's) run one at a time: a change waits up to 30 s for another change of the same cluster, then answers
 `409 Another change of this cluster is running. Try again in a moment.` and changes nothing (the load balancer
 controller enable, the CSI gateway switch and the block volumes action below take the lock before their first write).
@@ -3077,7 +3142,9 @@ It answers one result per requested item, with `state` `created`, `skipped`
   default's name that is disabled or not public blocks the item instead of
   getting a twin.
 - **Rules.** The plan gets the rules for `instance`, `instance_traffic`,
-  `volume`, `floating_ip`, `image`, `server_snapshot` and `server_protection`.
+  `volume`, `floating_ip`, `image`, `media`, `server_snapshot` and `server_protection`.
+  For existing plans, add one hourly `media` rule named `Project ISO storage`
+  on `size_gb` at the image rate for [confirmed project ISOs](customer-iso.md#storage-charges).
   GPU rules are added only when a Proxmox provider maps GPUs (`config.gpus`),
   the `share` rule only when a TrueNAS provider exists, the `bucket` rule only
   when an object-store provider exists, the `registry` rule only when a
@@ -3126,7 +3193,8 @@ does not block go-live.
 
 - **Public prices.** `catalog` includes one `attention` item (`unpriced:<serviceId>`) per Kubernetes, database,
   object storage or container registry provider without a price rule for `kubernetes_cluster`, `database_cluster`,
-  `bucket` or `registry` respectively. This includes PRIVATE providers and standalone stores, even without a saved Proxmox provider.
+  `bucket` or `registry` respectively. A Proxmox provider offering `server-media` is checked for a `media` rule.
+  This includes PRIVATE providers and standalone stores, even without a saved Proxmox provider.
   Only DISABLED providers are skipped. An enabled PUBLIC plan must cover that service ID or be unscoped. Any time
   unit counts. The rule must price `existence` or a numeric resource attribute with at least one tier. A price of
   zero counts. Filters on `service_id` and `region` must match the provider. Other filters, such as `engine`, do
@@ -3338,7 +3406,14 @@ are several, `errors.details.problems`.
   refused while the certificate the portal serves at `portalURL` does not verify for the URL's host with the system's
   roots and `portalCA` (the save opens one TLS connection there; the Check's row `functions-portal` says the same);
   a portal that does not answer the API is not refused for it. A PUT whose `spec.sandbox` names no
-  `functions` keeps the stored block. Once a run built functions (`status.sandbox.functions {portalURL, portalCA,
+  `functions` keeps the stored block. `spec.sandbox.functions.builds` (`{enabled, acknowledgeSharedNode, registryMirrors}`)
+  asks a run to qualify the site for builds of functions from GitHub ([function-build-qualification.md](function-build-qualification.md)).
+  `enabled: true` also needs `acknowledgeSharedNode: true`: a build runs on a machine of the platform cluster, with gVisor as the
+  one wall between a customer's Dockerfile and that machine. It needs functions on, placement `shared`, the project registry
+  (`spec.registry`) and an installed BOM with sandbox chart 0.3.1 or newer and the pinned fetch helper; else the save is refused
+  (`400 invalid_installation`). `registryMirrors` are at most four DNS names that builds pull public base images through:
+  left out, `mirror.gcr.io`; `[]`, none. A `functions` without `builds` keeps the stored one; `builds.enabled: false` stops new builds.
+  Once a run built functions (`status.sandbox.functions {portalURL, portalCA,
   tokenVersion}`, `portalCA` as its sha256; the token itself is in no answer), `enabled: false` with sandboxes
   that stay is refused while the
   sandbox provider's own functions block (`config.sandbox.functions.enabled`) is on: `409 functions_block_on`; and
